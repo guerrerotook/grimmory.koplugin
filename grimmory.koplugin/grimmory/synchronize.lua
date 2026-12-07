@@ -15,6 +15,12 @@ local function is_ambiguous_failure(code)
     return code == nil or code == 0
 end
 
+---@param book GrimmoryLocalBook
+---@return boolean
+local function is_current_local_book(book)
+    return util.fileExists(book.book_path) and util.partialMD5(book.book_path) == book.book_md5
+end
+
 ---@class GrimmorySynchronize
 ---@field repository GrimmoryLocalRepository
 ---@field reading_annotations GrimmoryReadingAnnotations
@@ -117,6 +123,15 @@ function GrimmorySynchronize:pushBookSessions(book_id, callback)
 
     local sessions = self.repository:getPendingSessions(book_id)
 
+    if #sessions > 0 and sessions[1].grimmory_id == nil then
+        logger:info("Reading sessions not synced, book is not linked to Grimmory:", book_id)
+        callback({
+            state = "session-unlinked",
+            bookPath = sessions[1].book_path,
+        })
+        return
+    end
+
     for _, session in ipairs(sessions) do
         local total_seconds = session.end_time - session.start_time
         local total_pages = session.end_page - session.start_page + 1
@@ -143,16 +158,6 @@ function GrimmorySynchronize:pushBookSessions(book_id, callback)
 
             self.repository:updateBookSyncTimestamp(book_id, "sessions", session.end_time)
 
-        elseif session.grimmory_id == nil then
-            logger:err("Session failed recording with error for book: ", book_id, " - ", "No Grimmory ID")
-            callback({
-                state = "session-error",
-                bookPath = session.book_path,
-            })
-
-            -- If an error happens for this session we bail early so
-            -- retries can happen again later
-            break
         else
             logger:dbg(
                 "Recording session",
@@ -432,6 +437,17 @@ function GrimmorySynchronize:synchronizeBookAnnotationsById(book_id)
 end
 
 function GrimmorySynchronize:pushAllPendingBookMetadata(callback)
+    if self.settings:getSyncReadingSessions() or self.settings:getSyncReadingProgress() then
+        local ok, message = pcall(self.associateUnlinkedBooks, self, callback)
+        if not ok then
+            logger:err("Failed to automatically link local books:", message)
+            callback({
+                state = "book-link-error",
+                message = message,
+            })
+        end
+    end
+
     local book_ids = self.repository:getBooksPendingSync(
         self.settings:getSyncReadingSessions(),
         self.settings:getSyncReadingProgress()
@@ -680,18 +696,37 @@ function GrimmorySynchronize:downloadBook(book_id, download_path)
 end
 
 ---@param book Book
+---@return string | nil book_path
+function GrimmorySynchronize:findLocalBookMatch(book)
+    local ok, local_books = self.repository:getUnlinkedBooks()
+    if not ok then
+        error("Could not read unlinked local books")
+    end
+
+    for _, local_book in ipairs(local_books) do
+        if is_current_local_book(local_book) and self.doc_metadata:isBook(local_book.book_path, book) then
+            return local_book.book_path
+        end
+    end
+
+    return nil
+end
+
+---@param book Book
 ---@return string download_path
 function GrimmorySynchronize:getBookDownloadPath(book)
     local existing_book_ok, existing_books = self.repository:findBooksByGrimmoryId(book.id)
     if existing_book_ok then
         for _, local_book in ipairs(existing_books) do
-            if (
-                util.fileExists(local_book.book_path) and
-                util.partialMD5(local_book.book_path) == local_book.book_md5
-            ) then
+            if is_current_local_book(local_book) then
                 return local_book.book_path
             end
         end
+    end
+
+    local local_match = self:findLocalBookMatch(book)
+    if local_match ~= nil then
+        return local_match
     end
 
     local download_directory = self.settings:getDownloadDirectory()
@@ -803,6 +838,64 @@ function GrimmorySynchronize:associateBook(book_path)
     end
 
     return nil
+end
+
+---@param callback function
+function GrimmorySynchronize:associateUnlinkedBooks(callback)
+    local ok, unlinked_books = self.repository:getUnlinkedBooks(true)
+    if not ok then
+        error("Could not read unlinked books with reading activity")
+    end
+
+    local remaining = {}
+    for _, book in ipairs(unlinked_books) do
+        if is_current_local_book(book) then
+            table.insert(remaining, book)
+        else
+            logger:warn("Cannot link reading activity for a missing or changed book:", book.book_path)
+            callback({ state = "session-unlinked", bookPath = book.book_path })
+        end
+    end
+
+    if #remaining == 0 then
+        return
+    end
+
+    -- Stream the catalog once for all candidates, stopping as soon as every book is matched.
+    for book in self.api:getBooks() do
+        for index = #remaining, 1, -1 do
+            local local_book = remaining[index]
+            if self.doc_metadata:isBook(local_book.book_path, book) then
+                -- Link the existing row so history recorded under an older path spelling stays attached.
+                local linked = self.repository:linkBook(local_book.id, book.id)
+                if linked then
+                    logger:info("Linked local book to Grimmory:", local_book.book_path, "-", book.id)
+                    callback({
+                        state = "book-linked",
+                        book_id = local_book.id,
+                        book_path = local_book.book_path,
+                        grimmory_id = book.id,
+                    })
+                else
+                    logger:err("Failed to write book association:", local_book.book_path)
+                    callback({
+                        state = "book-link-error",
+                        book_path = local_book.book_path,
+                    })
+                end
+                table.remove(remaining, index)
+            end
+        end
+
+        if #remaining == 0 then
+            return
+        end
+    end
+
+    for _, book in ipairs(remaining) do
+        logger:info("No Grimmory match for local reading activity:", book.book_path)
+        callback({ state = "session-unlinked", bookPath = book.book_path })
+    end
 end
 
 ---@param book_path string

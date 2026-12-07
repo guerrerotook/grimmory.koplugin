@@ -1,5 +1,6 @@
 local SQ3 = require("lua-ljsqlite3/init")
 local DataStorage = require("datastorage")
+local ffiutil = require("ffi/util")
 local util = require("util")
 
 local GrimmoryLogger = require("grimmory/logger")
@@ -148,6 +149,13 @@ end
 ---@return integer | nil book_id
 ---@return integer | nil grimmory_id
 function GrimmoryLocalRepository:upsertBook(book_path, grimmory_id)
+    local absolute_book_path = ffiutil.realpath(book_path)
+    if not absolute_book_path then
+        logger:err("Failed to resolve book path:", book_path)
+        return false, nil, nil
+    end
+    book_path = absolute_book_path
+
     local partial_md5 = util.partialMD5(book_path)
 
     local ok, book = with_database(
@@ -260,6 +268,13 @@ end
 ---@return integer | nil book_id
 ---@return integer | nil grimmory_id
 function GrimmoryLocalRepository:findBookByFile(book_path, partial_md5)
+    local absolute_book_path = ffiutil.realpath(book_path)
+    if not absolute_book_path then
+        logger:err("Failed to resolve book path:", book_path)
+        return false, nil, nil
+    end
+    book_path = absolute_book_path
+
     local ok, book = with_database(
         self.database_path,
         function(conn)
@@ -385,6 +400,77 @@ function GrimmoryLocalRepository:findBooksByGrimmoryId(grimmory_id)
 
     if not ok then
         logger:err("Failed to find book:", grimmory_id, "-", books)
+        return false, {}
+    end
+
+    return true, books
+end
+
+---@param book_id integer
+---@param grimmory_id integer
+---@return boolean ok
+function GrimmoryLocalRepository:linkBook(book_id, grimmory_id)
+    local ok, message = with_database(
+        self.database_path,
+        function(conn)
+            local stmt = conn:prepare([[
+                UPDATE book
+                SET grimmory_id = ?
+                WHERE id = ?
+            ]])
+            stmt:bind(grimmory_id, book_id)
+            stmt:step()
+            stmt:close()
+        end,
+        "rw"
+    )
+
+    if not ok then
+        logger:err("Failed to link book:", book_id, "-", message)
+    end
+
+    return ok
+end
+
+---@param with_events boolean | nil only include books with recorded reading activity
+---@return boolean ok
+---@return GrimmoryLocalBook[] books
+function GrimmoryLocalRepository:getUnlinkedBooks(with_events)
+    local ok, books = with_database(
+        self.database_path,
+        function(conn)
+            local stmt = conn:prepare([[
+                SELECT id, book_path, partial_md5
+                FROM book
+                WHERE grimmory_id IS NULL
+                    AND (
+                        ? = 0
+                        OR EXISTS (
+                            SELECT 1
+                            FROM book_session
+                            JOIN book_event ON book_session.id = book_event.session_id
+                            WHERE book_session.book_id = book.id
+                        )
+                    )
+            ]])
+
+            stmt:bind(with_events and 1 or 0)
+
+            local results = {}
+            for row in stmt:rows() do
+                table.insert(results, {
+                    id = tonumber(row[1]),
+                    book_path = row[2],
+                    book_md5 = row[3],
+                })
+            end
+            stmt:close()
+            return results
+        end
+    )
+
+    if not ok then
+        logger:err("Failed to get unlinked books:", books)
         return false, {}
     end
 
