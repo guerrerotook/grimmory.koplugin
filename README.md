@@ -50,6 +50,17 @@ reported twice.
 The pages you started and finished on are sent as the session location,
 which Grimmory shows in the reading session list.
 
+During a full sync, books with recorded reading activity that are already
+known to the plugin are automatically matched to Grimmory using ISBN or
+ASIN, even if they were copied manually or downloaded through OPDS.
+Matching local files are also reused during downloads, including files
+with different names or outside the download folder. This does not scan
+the device for books the plugin has never tracked.
+
+The sync summary reports newly linked books, books whose reading activity
+could not be linked, and linking errors. Unlinked reading activity is kept
+for a later sync. Missing or changed files are not automatically linked.
+
 Short sessions can be filtered out with:
 
 **Tools** -> **Grimmory** -> **Reading Session Thresholds**
