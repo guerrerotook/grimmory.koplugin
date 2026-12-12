@@ -490,6 +490,7 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
         local session_error_count = 0
         local session_unlinked_count = 0
         local book_linked_count = 0
+        local book_session_only_count = 0
         local book_link_error_count = 0
         local book_download_count = 0
         local book_refresh_count = 0
@@ -569,6 +570,9 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     session_unlinked_count = session_unlinked_count + 1
                 elseif progress.state == "book-linked" then
                     book_linked_count = book_linked_count + 1
+                    if progress.session_only then
+                        book_session_only_count = book_session_only_count + 1
+                    end
                 elseif progress.state == "book-link-error" then
                     book_link_error_count = book_link_error_count + 1
                 elseif progress.state == "book-downloaded" then
@@ -593,6 +597,10 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     book_upload_error_count = book_upload_error_count + 1
                 elseif progress.state == "book-pull-metadata" then
                     book_refresh_count = book_refresh_count + 1
+                end
+
+                if progress.session_only and progress.state ~= "book-linked" then
+                    book_session_only_count = book_session_only_count + 1
                 end
             end
         )
@@ -674,6 +682,13 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
 
             if book_linked_count > 0 then
                 table.insert(message, T(_("%1 book(s) linked to Grimmory"), book_linked_count))
+            end
+
+            if book_session_only_count > 0 then
+                table.insert(message, T(
+                    _("%1 book(s) linked for reading sessions only; progress and annotations were left unchanged"),
+                    book_session_only_count
+                ))
             end
 
             if book_link_error_count > 0 then

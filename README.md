@@ -57,9 +57,24 @@ Matching local files are also reused during downloads, including files
 with different names or outside the download folder. This does not scan
 the device for books the plugin has never tracked.
 
-The sync summary reports newly linked books, books whose reading activity
-could not be linked, and linking errors. Unlinked reading activity is kept
-for a later sync. Missing or changed files are not automatically linked.
+ISBN/ASIN matches are linked for reading sessions. Because the server does not
+provide a reliable file hash with its catalog records, these matches remain
+session-only: the plugin cannot prove that the local file has the same bytes as
+the Grimmory book. It does not download a second copy just to verify a match.
+Progress and annotations are left untouched for session-only links, which the
+sync summary identifies. Existing linked books and plugin-managed downloads
+retain their normal progress and annotation sync behavior.
+
+The plugin records ownership only for files it successfully downloads. Cleanup
+can remove those files when they are no longer on a selected shelf, provided
+their content still matches the recorded download. Manually copied, sideloaded,
+or changed files are not treated as plugin-managed and are not deleted by
+download cleanup. Pre-existing downloads without an ownership record are
+retained conservatively. A refresh of a session-only link is refused if the
+downloaded file differs, even when its filename extension matches.
+
+Unlinked reading activity is kept for a later sync. Missing or changed files
+are not automatically linked.
 
 Short sessions can be filtered out with:
 

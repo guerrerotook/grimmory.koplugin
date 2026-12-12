@@ -1,5 +1,6 @@
 local ReadCollection = require("readcollection")
 local md5 = require("ffi/MD5")
+local ffiutil = require("ffi/util")
 local util = require("util")
 
 local BookType = require("grimmory/book_type")
@@ -21,6 +22,66 @@ local function is_current_local_book(book)
     return util.fileExists(book.book_path) and util.partialMD5(book.book_path) == book.book_md5
 end
 
+---@param filename string | nil
+---@return string | nil
+local function file_extension(filename)
+    if type(filename) ~= "string" then
+        return nil
+    end
+
+    local extension = util.getFileNameSuffix(filename)
+    if type(extension) ~= "string" or extension == "" then
+        return nil
+    end
+
+    return extension:lower()
+end
+
+---@param path string
+---@return string
+local function canonical_path(path)
+    return ffiutil.realpath(path) or path
+end
+
+---@param local_identifiers table
+---@param remote_book Book
+---@return boolean
+local function identifiers_match(local_identifiers, remote_book)
+    local metadata = remote_book.metadata or {}
+    local function first_identifier(keys)
+        for _, key in ipairs(keys) do
+            local value = local_identifiers[key]
+            if value ~= nil and value ~= "" then
+                return tostring(value)
+            end
+        end
+    end
+
+    local isbn = first_identifier({
+        "isbn13", "urn:isbn13", "isbn10", "isbn", "urn:isbn",
+    })
+    local asin = first_identifier({ "amazon", "urn:amazon", "mobi-asin" })
+
+    return
+        isbn ~= nil
+        and (isbn == tostring(metadata.isbn10) or isbn == tostring(metadata.isbn13))
+        or asin ~= nil and asin == tostring(metadata.asin)
+end
+
+local function has_matchable_identifier(identifiers)
+    for _, key in ipairs({
+        "isbn13", "urn:isbn13", "isbn10", "isbn", "urn:isbn",
+        "amazon", "urn:amazon", "mobi-asin",
+    }) do
+        local value = identifiers[key]
+        if value ~= nil and value ~= "" then
+            return true
+        end
+    end
+
+    return false
+end
+
 ---@class GrimmorySynchronize
 ---@field repository GrimmoryLocalRepository
 ---@field reading_annotations GrimmoryReadingAnnotations
@@ -38,11 +99,320 @@ function GrimmorySynchronize:new(o)
     return o
 end
 
+-- The API catalog currently has no trustworthy file hash. Keep these links
+-- session-only until the server can prove that a local file matches its book.
+function GrimmorySynchronize:markSessionOnlyBook(book_id, book_path, book_md5)
+    if not self.settings or not self.settings.data or book_id == nil then
+        return false
+    end
+
+    local links = self.settings.data.session_only_links or {}
+    links[tostring(book_id)] = {
+        book_path = book_path and canonical_path(book_path) or nil,
+        book_md5 = book_md5,
+    }
+    self.settings.data.session_only_links = links
+    if book_path ~= nil and book_md5 ~= nil then
+        local paths = self.settings.data.session_only_paths or {}
+        local resolved_path = canonical_path(book_path)
+        paths[resolved_path .. "\n" .. book_md5] = {
+            book_path = resolved_path,
+            book_md5 = book_md5,
+        }
+        self.settings.data.session_only_paths = paths
+    end
+
+    if type(self.settings.write) ~= "function" then
+        return false
+    end
+
+    return self.settings:write() == true
+end
+
+function GrimmorySynchronize:markSessionOnlyPath(book_path, book_md5, grimmory_id)
+    if not self.settings or not self.settings.data or type(book_path) ~= "string" then
+        return false
+    end
+
+    book_path = canonical_path(book_path)
+    book_md5 = book_md5 or (util.fileExists(book_path) and util.partialMD5(book_path))
+    if type(book_md5) ~= "string" or book_md5 == "" then
+        return false
+    end
+
+    local paths = self.settings.data.session_only_paths or {}
+    paths[book_path .. "\n" .. book_md5] = {
+        book_path = book_path,
+        book_md5 = book_md5,
+        grimmory_id = grimmory_id,
+    }
+    self.settings.data.session_only_paths = paths
+
+    if type(self.settings.write) ~= "function" then
+        return false
+    end
+
+    return self.settings:write() == true
+end
+
+function GrimmorySynchronize:markNewlyVerifiedPath(book_path, book_md5, grimmory_id)
+    if not self.settings or not self.settings.data or type(book_path) ~= "string" then
+        return false
+    end
+
+    book_path = canonical_path(book_path)
+    book_md5 = book_md5 or (util.fileExists(book_path) and util.partialMD5(book_path))
+    if type(book_md5) ~= "string" or book_md5 == "" or grimmory_id == nil then
+        return false
+    end
+
+    local paths = self.settings.data.newly_verified_paths or {}
+    paths[book_path .. "\n" .. book_md5] = {
+        book_path = book_path,
+        book_md5 = book_md5,
+        grimmory_id = grimmory_id,
+    }
+    self.settings.data.newly_verified_paths = paths
+    if type(self.settings.write) ~= "function" then
+        return false
+    end
+
+    return self.settings:write() == true
+end
+
+function GrimmorySynchronize:markNewlyVerifiedBook(book_id, book_path, book_md5, grimmory_id)
+    if not self.settings or not self.settings.data or book_id == nil then
+        return false
+    end
+
+    local links = self.settings.data.newly_verified_links or {}
+    links[tostring(book_id)] = {
+        book_path = book_path and canonical_path(book_path) or nil,
+        book_md5 = book_md5,
+        grimmory_id = grimmory_id,
+    }
+    self.settings.data.newly_verified_links = links
+    return type(self.settings.write) == "function" and self.settings:write() == true
+end
+
+function GrimmorySynchronize:isNewlyVerifiedBook(book_id, book_path, grimmory_id)
+    local data = self.settings and self.settings.data
+    if data == nil then
+        return false
+    end
+
+    local links = data.newly_verified_links or {}
+    local link = book_id ~= nil and links[tostring(book_id)] or nil
+    if link ~= nil
+        and (grimmory_id == nil or tostring(link.grimmory_id) == tostring(grimmory_id))
+        and (
+            book_path == nil
+            or link.book_path == nil
+            or canonical_path(link.book_path) == canonical_path(book_path)
+        )
+    then
+        return true
+    end
+
+    if book_path ~= nil then
+        local resolved_path = canonical_path(book_path)
+        local current_md5 = util.fileExists(resolved_path) and util.partialMD5(resolved_path) or nil
+        for _, candidate in pairs(data.newly_verified_paths or {}) do
+            if candidate.book_path ~= nil
+                and canonical_path(candidate.book_path) == resolved_path
+                and (current_md5 == nil or candidate.book_md5 == current_md5)
+                and (grimmory_id == nil or tostring(candidate.grimmory_id) == tostring(grimmory_id))
+            then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+function GrimmorySynchronize:clearNewlyVerifiedBook(book_id, book_path)
+    local data = self.settings and self.settings.data
+    if data == nil or type(self.settings.write) ~= "function" then
+        return false
+    end
+
+    local links = data.newly_verified_links or {}
+    local paths = data.newly_verified_paths or {}
+    local previous_link = book_id ~= nil and links[tostring(book_id)] or nil
+    local path_key = nil
+    local previous_path = nil
+    if book_path ~= nil and util.fileExists(book_path) then
+        path_key = canonical_path(book_path) .. "\n" .. util.partialMD5(book_path)
+        previous_path = paths[path_key]
+    end
+
+    if book_id ~= nil then
+        links[tostring(book_id)] = nil
+    end
+    if path_key ~= nil then
+        paths[path_key] = nil
+    end
+    data.newly_verified_links = links
+    data.newly_verified_paths = paths
+
+    if self.settings:write() then
+        return true
+    end
+
+    if previous_link ~= nil then
+        links[tostring(book_id)] = previous_link
+    end
+    if path_key ~= nil and previous_path ~= nil then
+        paths[path_key] = previous_path
+    end
+    return false
+end
+
+---@param book_id integer | nil
+---@param book_path string | nil
+---@return boolean
+function GrimmorySynchronize:isSessionOnlyLink(book_id, book_path)
+    local data = self.settings and self.settings.data
+    local links = data and data.session_only_links
+    if book_id ~= nil and links ~= nil and links[tostring(book_id)] ~= nil then
+        return true
+    end
+
+    if book_path ~= nil then
+        local resolved_path = canonical_path(book_path)
+        if links ~= nil then
+            for _, link in pairs(links) do
+                if link.book_path ~= nil and canonical_path(link.book_path) == resolved_path then
+                    return true
+                end
+            end
+        end
+
+        local paths = data and data.session_only_paths
+        if paths ~= nil then
+            for _, link in pairs(paths) do
+                if link.book_path ~= nil and canonical_path(link.book_path) == resolved_path then
+                    return true
+                end
+            end
+        end
+    end
+
+    return false
+end
+
+function GrimmorySynchronize:markManagedDownload(
+    book_path,
+    grimmory_id,
+    expected_partial_md5,
+    expected_full_md5
+)
+    if not self.settings or not self.settings.data or not util.fileExists(book_path) then
+        return false
+    end
+
+    local book_md5 = expected_partial_md5 or util.partialMD5(book_path)
+    if type(book_md5) ~= "string" or book_md5 == "" then
+        logger:warn("Cannot record managed ownership without a file hash:", book_path)
+        return false
+    end
+    local full_md5 = expected_full_md5 or md5.sumFile(book_path)
+    if type(full_md5) ~= "string" or full_md5 == "" then
+        logger:warn("Cannot record managed ownership without a full file hash:", book_path)
+        return false
+    end
+
+    local downloads = self.settings.data.managed_downloads or {}
+    book_path = canonical_path(book_path)
+    downloads[book_path] = {
+        book_md5 = book_md5,
+        grimmory_id = grimmory_id,
+        full_md5 = full_md5,
+    }
+    self.settings.data.managed_downloads = downloads
+
+    if type(self.settings.write) ~= "function" then
+        return false
+    end
+
+    return self.settings:write() == true
+end
+
+---@param book_path string
+---@param grimmory_id number | nil
+---@return boolean
+function GrimmorySynchronize:isVerifiedBookLink(book_path, grimmory_id)
+    local data = self.settings and self.settings.data
+    local downloads = data and data.managed_downloads
+    book_path = canonical_path(book_path)
+    local owned = downloads and downloads[book_path]
+
+    return
+        owned ~= nil
+        and grimmory_id ~= nil
+        and tostring(owned.grimmory_id) == tostring(grimmory_id)
+        and util.fileExists(book_path)
+        and util.partialMD5(book_path) == owned.book_md5
+        and type(owned.full_md5) == "string"
+        and md5.sumFile(book_path) == owned.full_md5
+end
+
+---@param book_path string
+---@return boolean
+function GrimmorySynchronize:isManagedDownload(book_path)
+    local data = self.settings and self.settings.data
+    local downloads = data and data.managed_downloads
+    book_path = canonical_path(book_path)
+    local owned = downloads and downloads[book_path]
+
+    if owned == nil then
+        return false
+    end
+
+    if not util.fileExists(book_path)
+        or util.partialMD5(book_path) ~= owned.book_md5
+        or type(owned.full_md5) ~= "string"
+        or md5.sumFile(book_path) ~= owned.full_md5
+    then
+        downloads[book_path] = nil
+        if self.settings.write then
+            self.settings:write()
+        end
+        return false
+    end
+
+    return true
+end
+
 ---@param book_id integer
 ---@param callback function
 function GrimmorySynchronize:pushBookProgress(book_id, callback)
     if not self.settings:getSyncReadingProgress() then
         logger:info("Reading progress skipped because feature is disabled for:", book_id)
+        return
+    end
+
+    local linked_book_ok, linked_book = self.repository:findBookById(book_id)
+    if not linked_book_ok or linked_book == nil then
+        logger:err("Unable to verify linked book before pushing progress:", book_id)
+        return
+    end
+
+    if self:isSessionOnlyLink(book_id, linked_book.book_path) then
+        logger:warn("Reading progress skipped for an unverified session-only link:", book_id)
+        return
+    end
+    local newly_verified = self:isNewlyVerifiedBook(
+        book_id,
+        linked_book.book_path,
+        linked_book.grimmory_id
+    )
+    if newly_verified
+        and not self:isVerifiedBookLink(linked_book.book_path, linked_book.grimmory_id)
+        and not self:verifyRemoteBookFile(linked_book.book_path, linked_book.grimmory_id)
+    then
+        logger:warn("Reading progress skipped because file identity could not be verified:", book_id)
         return
     end
 
@@ -65,6 +435,22 @@ function GrimmorySynchronize:pushBookProgress(book_id, callback)
         return
     end
 
+    if newly_verified then
+        local _, _, remote_progress =
+            self.reading_progress_manager:getRemoteProgressForBook(progress.book_path)
+        if remote_progress == nil or type(remote_progress.end_time) ~= "number" then
+            -- A 404 is ambiguous (unknown hash or no progress), so it is not
+            -- safe to treat the remote as empty and push blindly.
+            logger:warn("Reading progress lookup was inconclusive; not pushing:", book_id)
+            return
+        end
+
+        if remote_progress.end_time >= progress.end_time then
+            logger:dbg("Remote reading progress is at least as recent, skipping:", book_id)
+            return
+        end
+    end
+
     logger:info("Synchronizing reading progress for:", book_id, ";", last_synced_at, "->", progress.end_time)
     local ok = self.reading_progress_manager:pushRemoteProgress(progress)
 
@@ -76,6 +462,9 @@ function GrimmorySynchronize:pushBookProgress(book_id, callback)
         })
 
         self.repository:updateBookSyncTimestamp(book_id, "progress", progress.end_time)
+        if newly_verified then
+            self:clearNewlyVerifiedBook(book_id, linked_book.book_path)
+        end
     else
         callback({
             state = "progress-failed",
@@ -389,6 +778,50 @@ function GrimmorySynchronize:pullBookAnnotations(book_path, book_grimmory_id)
     )
 end
 
+---@param book_path string
+---@param grimmory_id number | nil
+---@return boolean
+function GrimmorySynchronize:verifyRemoteBookFile(book_path, grimmory_id)
+    if grimmory_id == nil or not util.fileExists(book_path) then
+        return false
+    end
+
+    local local_full_md5 = md5.sumFile(book_path)
+    if type(local_full_md5) ~= "string" or local_full_md5 == "" then
+        return false
+    end
+
+    local cache = self.verified_remote_books or {}
+    self.verified_remote_books = cache
+    local cache_key = tostring(grimmory_id) .. "\n" .. canonical_path(book_path) .. "\n" .. local_full_md5
+    if cache[cache_key] then
+        return true
+    end
+
+    local temp_path = book_path .. ".grimmory-verify.tmp"
+    if util.fileExists(temp_path) then
+        logger:warn("Skipping remote file verification because the temporary path exists:", temp_path)
+        return false
+    end
+
+    local download_ok = self:downloadBook(grimmory_id, temp_path)
+    if not download_ok then
+        util.removeFile(temp_path)
+        return false
+    end
+
+    local remote_full_md5 = md5.sumFile(temp_path)
+    util.removeFile(temp_path)
+
+    if remote_full_md5 ~= local_full_md5 then
+        logger:warn("Local bytes do not match the Grimmory book:", book_path, "-", grimmory_id)
+        return false
+    end
+
+    cache[cache_key] = true
+    return true
+end
+
 -- Pushes local annotation changes and pulls back whatever Grimmory has,
 -- which is also how annotations created elsewhere reach the device.
 ---@param book_path string
@@ -401,6 +834,18 @@ function GrimmorySynchronize:synchronizeBookAnnotations(book_path, book_grimmory
 
     if book_grimmory_id == nil then
         logger:dbg("Annotations skipped because book is not associated:", book_path)
+        return
+    end
+
+    if self:isSessionOnlyLink(nil, book_path) then
+        logger:warn("Annotations skipped for an unverified session-only link:", book_path)
+        return
+    end
+    if self:isNewlyVerifiedBook(nil, book_path, book_grimmory_id)
+        and not self:isVerifiedBookLink(book_path, book_grimmory_id)
+        and not self:verifyRemoteBookFile(book_path, book_grimmory_id)
+    then
+        logger:warn("Annotations skipped because file identity could not be verified:", book_path)
         return
     end
 
@@ -666,16 +1111,68 @@ function GrimmorySynchronize:removeEmptyShelves(callback)
     ReadCollection:write()
 end
 
-function GrimmorySynchronize:pullBookProgress(book_path)
+function GrimmorySynchronize:pullBookProgress(book_path, grimmory_id, book_id, reused_book)
     if not self.settings:getSyncReadingProgress() then
         return
     end
 
+    if self:isSessionOnlyLink(nil, book_path) then
+        logger:warn("Reading progress skipped for an unverified session-only link:", book_path)
+        return
+    end
+
+    local newly_verified = self:isNewlyVerifiedBook(book_id, book_path, grimmory_id)
+    if newly_verified
+        and not self:isVerifiedBookLink(book_path, grimmory_id)
+        and not self:verifyRemoteBookFile(book_path, grimmory_id)
+    then
+        logger:warn("Reading progress skipped because file identity could not be verified:", book_path)
+        return
+    end
+
+    if (reused_book or newly_verified)
+        and self.doc_metadata
+        and self.doc_metadata.getDocSettings
+    then
+        local sidecar = self.doc_metadata:getDocSettings(book_path)
+        if sidecar:readSetting("percent_finished") ~= nil
+            or sidecar:readSetting("last_xpointer") ~= nil
+            or sidecar:readSetting("last_page") ~= nil
+        then
+            logger:warn("Reading progress skipped because local sidecar has no comparable timestamp:", book_path)
+            return
+        end
+    end
+
+    local local_progress = nil
+    if reused_book and book_id ~= nil then
+        local progress_ok
+        progress_ok, local_progress = self.repository:getReadingProgress(book_id)
+        if not progress_ok then
+            logger:warn("Reading progress skipped because local progress could not be read:", book_path)
+            return
+        end
+    end
+
     local _, _, progress = self.reading_progress_manager:getRemoteProgressForBook(book_path)
 
-    if progress then
-        self.reading_progress_manager:applyProgress(progress)
+    if progress == nil or type(progress.end_time) ~= "number" then
+        logger:warn("Reading progress lookup was inconclusive; preserving local position:", book_path)
+        return
     end
+
+    if local_progress == nil then
+        local_progress = self.reading_progress_manager:getLocalProgressForBook(book_path)
+    end
+    if local_progress ~= nil
+        and type(local_progress.end_time) == "number"
+        and local_progress.end_time >= progress.end_time
+    then
+        logger:dbg("Local reading progress is at least as recent, skipping pull:", book_path)
+        return
+    end
+
+    self.reading_progress_manager:applyProgress(progress)
 end
 
 function GrimmorySynchronize:downloadBook(book_id, download_path)
@@ -695,17 +1192,74 @@ function GrimmorySynchronize:downloadBook(book_id, download_path)
     return true, nil
 end
 
----@param book Book
----@return string | nil book_path
-function GrimmorySynchronize:findLocalBookMatch(book)
-    local ok, local_books = self.repository:getUnlinkedBooks()
-    if not ok then
-        error("Could not read unlinked local books")
+---@param local_books GrimmoryLocalBook[]
+---@return table
+function GrimmorySynchronize:prepareLocalBookCandidates(local_books)
+    local candidates = { identifiers_by_path = {} }
+
+    for _, local_book in ipairs(local_books or {}) do
+        if is_current_local_book(local_book) then
+            local identifiers = nil
+            if self.doc_metadata.getIdentifiers then
+                identifiers = self.doc_metadata:getIdentifiers(local_book.book_path)
+            end
+            candidates.identifiers_by_path[canonical_path(local_book.book_path)] = identifiers or {}
+
+            table.insert(candidates, {
+                book = local_book,
+                identifiers = identifiers,
+                used = false,
+            })
+        end
     end
 
-    for _, local_book in ipairs(local_books) do
-        if is_current_local_book(local_book) and self.doc_metadata:isBook(local_book.book_path, book) then
-            return local_book.book_path
+    return candidates
+end
+
+function GrimmorySynchronize:getCachedIdentifiers(book_path, candidates)
+    if not self.doc_metadata.getIdentifiers then
+        return {}
+    end
+
+    candidates = candidates or { identifiers_by_path = {} }
+    candidates.identifiers_by_path = candidates.identifiers_by_path or {}
+    local key = canonical_path(book_path)
+    local identifiers = candidates.identifiers_by_path[key]
+    if identifiers == nil then
+        identifiers = self.doc_metadata:getIdentifiers(book_path) or {}
+        candidates.identifiers_by_path[key] = identifiers
+    end
+
+    return identifiers
+end
+
+function GrimmorySynchronize:findLocalBookMatch(book, candidates)
+    if candidates == nil then
+        local ok, local_books = self.repository:getUnlinkedBooks()
+        if not ok then
+            error("Could not read unlinked local books")
+        end
+
+        candidates = self:prepareLocalBookCandidates(local_books)
+    end
+
+    local wanted_extension = file_extension(book.primary_file and book.primary_file.filename)
+    if wanted_extension == nil then
+        return nil
+    end
+
+    for _, candidate in ipairs(candidates) do
+        local local_book = candidate.book
+        if not candidate.used and file_extension(local_book.book_path) == wanted_extension then
+            local matched = false
+            if candidate.identifiers ~= nil then
+                matched = identifiers_match(candidate.identifiers, book)
+            end
+
+            if matched then
+                candidate.used = true
+                return local_book.book_path
+            end
         end
     end
 
@@ -714,19 +1268,24 @@ end
 
 ---@param book Book
 ---@return string download_path
-function GrimmorySynchronize:getBookDownloadPath(book)
+function GrimmorySynchronize:getBookDownloadPath(book, candidates)
+    local wanted_extension = file_extension(book.primary_file and book.primary_file.filename)
+
     local existing_book_ok, existing_books = self.repository:findBooksByGrimmoryId(book.id)
     if existing_book_ok then
         for _, local_book in ipairs(existing_books) do
-            if is_current_local_book(local_book) then
-                return local_book.book_path
+            if wanted_extension ~= nil
+                and file_extension(local_book.book_path) == wanted_extension
+                and is_current_local_book(local_book)
+            then
+                return local_book.book_path, true
             end
         end
     end
 
-    local local_match = self:findLocalBookMatch(book)
+    local local_match = self:findLocalBookMatch(book, candidates)
     if local_match ~= nil then
-        return local_match
+        return local_match, false
     end
 
     local download_directory = self.settings:getDownloadDirectory()
@@ -744,26 +1303,30 @@ function GrimmorySynchronize:getBookDownloadPath(book)
         end
 
         -- If the path exists we have to check to make sure that it is actually the book we care about
-        if self.doc_metadata:isBook(download_path, book) then
-            -- We have a match, this path is safe.
-            return download_path
+        if wanted_extension ~= nil
+            and file_extension(download_path) == wanted_extension
+            and identifiers_match(self:getCachedIdentifiers(download_path, candidates), book)
+        then
+            -- Reuse is non-destructive; it remains a session-only link until
+            -- a server file hash can verify byte compatibility.
+            return download_path, false
         end
     end
 
     -- At this point we need a fallback name.  `downloaded-${BOOK_ID}.${EXT}` is not
     -- great but I don't know a better safe way off hand.
 
-    local file_extension = nil
+    local extension_suffix = nil
 
     if book.primary_file ~= nil then
-        file_extension = util.getFileNameSuffix(book.primary_file.filename)
+        extension_suffix = util.getFileNameSuffix(book.primary_file.filename)
     end
 
-    if file_extension == "" or file_extension == nil then
-        file_extension = "bin"
+    if extension_suffix == "" or extension_suffix == nil then
+        extension_suffix = "bin"
     end
 
-    local download_path = download_directory .. "/downloaded-" .. tonumber(book.id) .. "." .. file_extension
+    local download_path = download_directory .. "/downloaded-" .. tonumber(book.id) .. "." .. extension_suffix
 
     -- If this path doesn't exist yet, we're good?
     if not util.fileExists(download_path) then
@@ -771,14 +1334,15 @@ function GrimmorySynchronize:getBookDownloadPath(book)
     end
 
     -- Okay, this file exists.  It's GOT to be our file, though, right?
-    if self.doc_metadata:isBook(download_path, book) then
-        -- We have a match, this path is safe.
-        return download_path
+    if wanted_extension ~= nil
+        and file_extension(download_path) == wanted_extension
+        and identifiers_match(self:getCachedIdentifiers(download_path, candidates), book)
+    then
+        return download_path, false
     end
 
-    -- Give up.
-    logger:warn("Could not verify book, but proceeding anyway with path:", book.id, "at", download_path)
-    return download_path
+    -- Never let a download overwrite an unrelated file at the fallback path.
+    error("Download path already exists and could not be verified: " .. download_path)
 end
 
 ---@param book_path string
@@ -824,16 +1388,47 @@ end
 ---@param book_path string
 ---@return integer | nil grimmory_id
 function GrimmorySynchronize:associateBook(book_path)
+    local local_identifiers = self:getCachedIdentifiers(book_path)
     for book in self.api:getBooks() do
-        if self.doc_metadata:isBook(book_path, book) then
-            local ok = self.repository:upsertBook(book_path, book.id)
+        if identifiers_match(local_identifiers, book) then
+            if not self:markSessionOnlyPath(book_path, nil, book.id) then
+                logger:err("Unable to persist session-only link; leaving book unlinked:", book_path)
+                return nil
+            end
+
+            local ok, local_book_id = self.repository:upsertBook(book_path, nil)
 
             if not ok then
                 logger:err("Failed to write book association:", book_path)
                 return nil
             end
 
-            return book.id
+            local existing_ok, existing_book = self.repository:findBookById(local_book_id)
+            if not existing_ok or not existing_book then
+                return nil
+            end
+
+            if existing_book.grimmory_id ~= nil and existing_book.grimmory_id ~= book.id then
+                logger:warn("Refusing to replace an existing Grimmory association:", book_path)
+                return nil
+            end
+
+            if not self:markSessionOnlyBook(
+                local_book_id,
+                book_path,
+                util.partialMD5(book_path)
+            ) then
+                logger:err("Unable to persist session-only link; leaving book unlinked:", book_path)
+                return nil
+            end
+
+            if existing_book.grimmory_id == nil
+                and not self.repository:linkBook(local_book_id, book.id)
+            then
+                return nil
+            end
+
+            return book.id, true
         end
     end
 
@@ -850,7 +1445,11 @@ function GrimmorySynchronize:associateUnlinkedBooks(callback)
     local remaining = {}
     for _, book in ipairs(unlinked_books) do
         if is_current_local_book(book) then
-            table.insert(remaining, book)
+            local identifiers = self:getCachedIdentifiers(book.book_path)
+            table.insert(remaining, {
+                book = book,
+                identifiers = identifiers,
+            })
         else
             logger:warn("Cannot link reading activity for a missing or changed book:", book.book_path)
             callback({ state = "session-unlinked", bookPath = book.book_path })
@@ -861,13 +1460,45 @@ function GrimmorySynchronize:associateUnlinkedBooks(callback)
         return
     end
 
+    local candidates = {}
+    for _, candidate in ipairs(remaining) do
+        if candidate.identifiers ~= nil then
+            table.insert(candidates, candidate)
+        end
+    end
+
+    local catalog_needed = false
+    for _, candidate in ipairs(candidates) do
+        if has_matchable_identifier(candidate.identifiers or {}) then
+            catalog_needed = true
+            break
+        end
+    end
+    if not catalog_needed then
+        for _, candidate in ipairs(remaining) do
+            callback({
+                state = "session-unlinked",
+                bookPath = candidate.book.book_path,
+            })
+        end
+        return
+    end
+
     -- Stream the catalog once for all candidates, stopping as soon as every book is matched.
     for book in self.api:getBooks() do
         for index = #remaining, 1, -1 do
-            local local_book = remaining[index]
-            if self.doc_metadata:isBook(local_book.book_path, book) then
+            local candidate = remaining[index]
+            local local_book = candidate.book
+            local matches = identifiers_match(candidate.identifiers or {}, book)
+
+            if matches then
                 -- Link the existing row so history recorded under an older path spelling stays attached.
-                local linked = self.repository:linkBook(local_book.id, book.id)
+                local marker_saved = self:markSessionOnlyBook(
+                    local_book.id,
+                    local_book.book_path,
+                    local_book.book_md5
+                )
+                local linked = marker_saved and self.repository:linkBook(local_book.id, book.id)
                 if linked then
                     logger:info("Linked local book to Grimmory:", local_book.book_path, "-", book.id)
                     callback({
@@ -875,6 +1506,7 @@ function GrimmorySynchronize:associateUnlinkedBooks(callback)
                         book_id = local_book.id,
                         book_path = local_book.book_path,
                         grimmory_id = book.id,
+                        session_only = true,
                     })
                 else
                     logger:err("Failed to write book association:", local_book.book_path)
@@ -892,7 +1524,8 @@ function GrimmorySynchronize:associateUnlinkedBooks(callback)
         end
     end
 
-    for _, book in ipairs(remaining) do
+    for _, candidate in ipairs(remaining) do
+        local book = candidate.book
         logger:info("No Grimmory match for local reading activity:", book.book_path)
         callback({ state = "session-unlinked", bookPath = book.book_path })
     end
@@ -901,6 +1534,25 @@ end
 ---@param book_path string
 ---@param grimmory_id number
 function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
+    local session_only = self:isSessionOnlyLink(book_id, book_path)
+
+    if session_only then
+        local remote_book = nil
+        for book in self.api:getBooks() do
+            if tostring(book.id) == tostring(grimmory_id) then
+                remote_book = book
+                break
+            end
+        end
+
+        local remote_extension = file_extension(
+            remote_book and remote_book.primary_file and remote_book.primary_file.filename
+        )
+        if remote_book == nil or remote_extension ~= file_extension(book_path) then
+            return false, "Cannot refresh a session-only link with a different or unknown file format"
+        end
+    end
+
     local temp_path = book_path .. ".tmp"
 
     -- Download book to temp path
@@ -920,10 +1572,17 @@ function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
         return true, book_id
     end
 
+    if session_only then
+        -- Matching extensions are necessary but not sufficient proof that an
+        -- ISBN/ASIN-linked local copy is the same document. Preserve it unless
+        -- the downloaded bytes are exactly identical.
+        util.removeFile(temp_path)
+        logger:warn("Refusing to overwrite a session-only local book:", book_path)
+        return false, "Cannot verify the server file hash; local book was preserved"
+    end
+
     local temp_partial_md5 = util.partialMD5(temp_path)
-    local book_partial_md5 = util.partialMD5(book_path)
-
-
+    local current_partial_md5 = util.partialMD5(book_path)
     local backup_path = book_path .. ".bak"
 
     if util.fileExists(backup_path) then
@@ -931,26 +1590,35 @@ function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
         util.removeFile(backup_path)
     end
 
+    local managed = self:isManagedDownload(book_path)
+    local managed_path = canonical_path(book_path)
+    local previous_owner = managed
+        and self.settings.data.managed_downloads[managed_path]
+        or nil
+    if managed and not self:markManagedDownload(
+        book_path,
+        grimmory_id,
+        temp_partial_md5,
+        temp_md5
+    ) then
+        util.removeFile(temp_path)
+        return false, "Unable to persist refreshed download ownership"
+    end
+
     local finalize_ok, finalize_message = pcall(function()
         local backup_ok, backup_message = os.rename(book_path, backup_path)
-
         if not backup_ok then
             error(backup_message)
         end
 
         local move_ok, move_message = os.rename(temp_path, book_path)
-
         if not move_ok then
             error(move_message)
         end
 
-        if temp_partial_md5 == book_partial_md5 then
-            logger:dbg("Partial md5 is a match, no database changes needed")
-        else
-            logger:info("Partial MD5 is a mismatch so we need to rewrite database")
-            -- Update session data from old_book_id to new_book_id
-            local update_book_ok, update_book_message = self.repository:updateBook(book_id, temp_partial_md5)
-
+        if temp_partial_md5 ~= current_partial_md5 then
+            local update_book_ok, update_book_message =
+                self.repository:updateBook(book_id, temp_partial_md5)
             if not update_book_ok then
                 error(update_book_message)
             end
@@ -959,32 +1627,30 @@ function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
 
     if not finalize_ok then
         if util.fileExists(backup_path) then
-            logger:dbg("Rolling back: Renaming", backup_path, "to", book_path)
             os.rename(backup_path, book_path)
         end
-
-        util.removeFile(backup_path)
+        if managed and previous_owner ~= nil then
+            self.settings.data.managed_downloads[managed_path] = previous_owner
+            self.settings:write()
+        end
         util.removeFile(temp_path)
-
         logger:err("Failed to replace files:", book_path, finalize_message)
         return false, finalize_message
     end
 
-    logger:dbg("Cleaning up files from rename")
     util.removeFile(backup_path)
     util.removeFile(temp_path)
-
     return true, book_id
 end
 
 ---@param book Book
 ---@return string download_path
 ---@return boolean is_downloaded
-function GrimmorySynchronize:pullBook(book)
+function GrimmorySynchronize:pullBook(book, candidates)
     local book_exists = false
     local is_downloaded = false
 
-    local download_path = self:getBookDownloadPath(book)
+    local download_path, established_link = self:getBookDownloadPath(book, candidates)
 
     -- TODO: Search through known books from collections for this book
     --       If found, set the `download path to that value.
@@ -1003,6 +1669,12 @@ function GrimmorySynchronize:pullBook(book)
             if ok then
                 logger:info("Book downloaded:", book.id, " - ", download_path)
                 book_exists = true
+                if not self:markManagedDownload(download_path, book.id) then
+                    error("Unable to persist managed download ownership; keeping the file")
+                end
+                if not self:markNewlyVerifiedPath(download_path, nil, book.id) then
+                    error("Unable to persist verified book identity; keeping the file")
+                end
             else
                 error(message)
             end
@@ -1012,15 +1684,53 @@ function GrimmorySynchronize:pullBook(book)
     end
 
     if book_exists and download_path then
-        self.repository:upsertBook(download_path, book.id)
+        local session_only = false
+        if not is_downloaded and not established_link then
+            session_only = true
+            if not self:markSessionOnlyPath(download_path, nil, book.id) then
+                error("Unable to persist session-only link; leaving book unlinked")
+            end
+        end
+
+        local _, local_book_id, existing_grimmory_id = self.repository:upsertBook(download_path, nil)
+        if local_book_id == nil then
+            error("Could not track downloaded or reused book")
+        end
+
+        if existing_grimmory_id ~= nil and existing_grimmory_id ~= book.id then
+            error("Refusing to replace an existing Grimmory association")
+        end
+
+        local verified_download = self:isVerifiedBookLink(download_path, book.id)
+        if not verified_download and session_only then
+            if not self:markSessionOnlyBook(local_book_id, download_path, util.partialMD5(download_path)) then
+                error("Unable to persist session-only link; leaving book unlinked")
+            end
+        elseif not established_link and is_downloaded
+            and not self:markNewlyVerifiedBook(
+                local_book_id,
+                download_path,
+                util.partialMD5(download_path),
+                book.id
+            )
+        then
+            error("Unable to persist verified book identity; leaving book unlinked")
+        end
+
+        if existing_grimmory_id == nil
+            and not self.repository:linkBook(local_book_id, book.id)
+        then
+            error("Could not link book to Grimmory")
+        end
 
         -- After we're done, if the book exists we should attach it
-        -- to associated shelves and pull the book progress.
+        -- to associated shelves. Progress remains untouched until the
+        -- server can prove this file's hash belongs to this book.
         self:associateWithShelves(download_path, book.shelves or {})
-        self:pullBookProgress(download_path)
+        self:pullBookProgress(download_path, book.id, local_book_id, not is_downloaded)
     end
 
-    return download_path, is_downloaded
+    return download_path, is_downloaded, self:isSessionOnlyLink(nil, download_path)
 end
 
 ---@param book_path string
@@ -1062,6 +1772,14 @@ function GrimmorySynchronize:pullBooks(callback)
         return
     end
 
+    local candidates_ok, unlinked_books = self.repository:getUnlinkedBooks()
+    if not candidates_ok then
+        error("Could not read local books before download sync")
+    end
+    -- Hash and read local identifiers once per run rather than for every
+    -- remote book. Candidate records are marked used after a local match.
+    local local_candidates = self:prepareLocalBookCandidates(unlinked_books)
+
     local seen_books = {}
     local seen_grimmory_ids = {}
 
@@ -1069,7 +1787,8 @@ function GrimmorySynchronize:pullBooks(callback)
         if self:isTargetBook(book) then
             seen_grimmory_ids[tostring(book.id)] = true
 
-            local pull_ok, pull_path_or_message, is_downloaded = pcall(self.pullBook, self, book, callback)
+            local pull_ok, pull_path_or_message, is_downloaded, session_only =
+                pcall(self.pullBook, self, book, local_candidates)
             if pull_ok then
                 seen_books[pull_path_or_message] = true
 
@@ -1080,6 +1799,7 @@ function GrimmorySynchronize:pullBooks(callback)
                         book_path = pull_path_or_message,
                         viewed_books = element_count,
                         total_books = total_books,
+                        session_only = session_only,
                     })
                 else
                     callback({
@@ -1088,6 +1808,7 @@ function GrimmorySynchronize:pullBooks(callback)
                         book_path = pull_path_or_message,
                         viewed_books = element_count,
                         total_books = total_books,
+                        session_only = session_only,
                     })
                 end
             else
@@ -1119,6 +1840,13 @@ function GrimmorySynchronize:pullBooks(callback)
                 if seen_books[path] then
                     -- We saw this specific file and can skip
                     -- We don't need to do the database lookup
+                    return
+                end
+
+                -- Cleanup ownership is deliberately independent of a
+                -- Grimmory ID link: sideloaded files may be linked for
+                -- reading sessions but must never be treated as downloads.
+                if not self:isManagedDownload(path) then
                     return
                 end
 
@@ -1232,9 +1960,17 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
         -- Try to find a grimmory ID for this book
         logger:info("Searching Grimmory for book:", book_path)
 
-        grimmory_id = self:associateBook(book_path)
+        local session_only
+        grimmory_id, session_only = self:associateBook(book_path)
         if grimmory_id ~= nil then
             logger:info("Found book in Grimmory:", book_path)
+            callback({
+                state = "book-linked",
+                book_id = book_id,
+                book_path = book_path,
+                grimmory_id = grimmory_id,
+                session_only = session_only,
+            })
         else
             logger:warn("Unable to locate book in Grimmory:", book_path)
         end
@@ -1255,7 +1991,7 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
     })
 
     -- Then, try to get progress
-    self:pullBookProgress(book_path)
+    self:pullBookProgress(book_path, grimmory_id, book_id, false)
 
     logger:info("Done synchronizing book:", book_path)
 end

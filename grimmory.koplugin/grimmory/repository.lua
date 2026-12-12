@@ -36,6 +36,148 @@ local function with_database(database_path, callback, flags)
     return ok, result
 end
 
+local function selectBookByPathAndMd5(conn, book_path, partial_md5)
+    local stmt = conn:prepare([[
+        SELECT id, grimmory_id
+        FROM book
+        WHERE book_path = ? AND partial_md5 = ?
+    ]])
+    stmt:bind(book_path, partial_md5)
+    local row = stmt:step()
+    stmt:close()
+
+    if not row then
+        return nil
+    end
+
+    return {
+        id = tonumber(row[1]),
+        grimmory_id = tonumber(row[2]),
+    }
+end
+
+local function updateBookGrimmoryId(conn, book_id, grimmory_id)
+    if grimmory_id == nil then
+        return
+    end
+
+    local stmt = conn:prepare([[
+        UPDATE book
+        SET grimmory_id = ?
+        WHERE id = ?
+    ]])
+    stmt:bind(grimmory_id, book_id)
+    stmt:step()
+    stmt:close()
+end
+
+local function canonicalizeBookRow(
+    conn,
+    canonical_book_path,
+    partial_md5,
+    grimmory_id
+)
+    local reconcile_ok, reconcile_result, reconcile_id, reconcile_gid =
+        pcall(function()
+            conn:exec("BEGIN")
+
+            local canonical_book = selectBookByPathAndMd5(
+                conn,
+                canonical_book_path,
+                partial_md5
+            )
+            local aliases = {}
+
+            local select_aliases = conn:prepare([[
+                SELECT id, book_path, grimmory_id
+                FROM book
+                WHERE partial_md5 = ?
+            ]])
+            select_aliases:bind(partial_md5)
+            for row in select_aliases:rows() do
+                local stored_path = row[2]
+                local resolved_path = ffiutil.realpath(stored_path)
+                if resolved_path == canonical_book_path then
+                    table.insert(aliases, {
+                        id = tonumber(row[1]),
+                        grimmory_id = tonumber(row[3]),
+                    })
+                end
+            end
+            select_aliases:close()
+
+            if canonical_book == nil and #aliases > 0 then
+                local alias = aliases[1]
+                local update_stmt = conn:prepare([[
+                    UPDATE book
+                    SET book_path = ?
+                    WHERE id = ?
+                ]])
+                update_stmt:bind(canonical_book_path, alias.id)
+                update_stmt:step()
+                update_stmt:close()
+                canonical_book = alias
+            end
+
+            if canonical_book == nil then
+                conn:exec("COMMIT")
+                return true, nil, grimmory_id
+            end
+
+            local existing_identity = canonical_book.grimmory_id
+            local conflicting_identity = false
+            for _, alias in ipairs(aliases) do
+                if alias.grimmory_id ~= nil then
+                    if grimmory_id ~= nil and alias.id ~= canonical_book.id
+                        and alias.grimmory_id ~= grimmory_id then
+                        conflicting_identity = true
+                        break
+                    end
+                    if existing_identity == nil then
+                        existing_identity = alias.grimmory_id
+                    elseif existing_identity ~= alias.grimmory_id then
+                        conflicting_identity = true
+                        break
+                    end
+                end
+            end
+
+            if conflicting_identity then
+                conn:exec("ROLLBACK")
+                return false, nil, nil
+            end
+
+            local persistent_grimmory_id = canonical_book.grimmory_id
+            if grimmory_id ~= nil then
+                persistent_grimmory_id = grimmory_id
+            elseif persistent_grimmory_id == nil then
+                persistent_grimmory_id = existing_identity
+            end
+
+            if persistent_grimmory_id ~= nil
+                and canonical_book.grimmory_id ~= persistent_grimmory_id then
+                updateBookGrimmoryId(
+                    conn,
+                    canonical_book.id,
+                    persistent_grimmory_id
+                )
+                canonical_book.grimmory_id = persistent_grimmory_id
+            end
+
+            conn:exec("COMMIT")
+            return true, canonical_book.id, persistent_grimmory_id
+        end)
+
+    if not reconcile_ok then
+        pcall(function()
+            conn:exec("ROLLBACK")
+        end)
+        return false, nil, nil
+    end
+
+    return reconcile_result, reconcile_id, reconcile_gid
+end
+
 ---@class GrimmoryLocalBook
 ---@field id integer
 ---@field book_md5 string
@@ -161,6 +303,25 @@ function GrimmoryLocalRepository:upsertBook(book_path, grimmory_id)
     local ok, book = with_database(
         self.database_path,
         function(conn)
+            local reconcile_ok, canonical_book_id, canonical_grimmory_id =
+                canonicalizeBookRow(
+                    conn,
+                    book_path,
+                    partial_md5,
+                    grimmory_id
+                )
+
+            if not reconcile_ok then
+                error("Failed to reconcile canonical book path")
+            end
+
+            if canonical_book_id ~= nil then
+                return {
+                    id = canonical_book_id,
+                    grimmory_id = canonical_grimmory_id,
+                }
+            end
+
             -- Remember that `OR IGNORE` will ignore almost all
             -- data type or constraint failures.
             local insert_stmt = conn:prepare([[
@@ -278,6 +439,25 @@ function GrimmoryLocalRepository:findBookByFile(book_path, partial_md5)
     local ok, book = with_database(
         self.database_path,
         function(conn)
+            local reconcile_ok, canonical_book_id, canonical_grimmory_id =
+                canonicalizeBookRow(
+                    conn,
+                    book_path,
+                    partial_md5,
+                    nil
+                )
+
+            if not reconcile_ok then
+                error("Failed to reconcile canonical book path")
+            end
+
+            if canonical_book_id ~= nil then
+                return {
+                    id = canonical_book_id,
+                    grimmory_id = canonical_grimmory_id,
+                }
+            end
+
             local select_stmt = conn:prepare([[
                 SELECT
                     id,
@@ -301,7 +481,8 @@ function GrimmoryLocalRepository:findBookByFile(book_path, partial_md5)
                 id = tonumber(row[1]),
                 grimmory_id = tonumber(row[2]),
             }
-        end
+        end,
+        "rw"
     )
 
     if not ok then
