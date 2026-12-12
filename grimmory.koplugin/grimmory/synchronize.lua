@@ -185,14 +185,115 @@ function GrimmorySynchronize:markNewlyVerifiedBook(book_id, book_path, book_md5,
         return false
     end
 
-    local links = self.settings.data.newly_verified_links or {}
-    links[tostring(book_id)] = {
+    local data = self.settings.data
+    local key = tostring(book_id)
+    local verified_links = data.newly_verified_links or {}
+    local previous_verified_link = verified_links[key]
+    local session_links = data.session_only_links or {}
+    local session_paths = data.session_only_paths or {}
+    local removed_session_links = {}
+    local removed_session_paths = {}
+    local resolved_path = book_path and canonical_path(book_path) or nil
+
+    if resolved_path ~= nil then
+        local session_link = session_links[key]
+        if session_link ~= nil
+            and session_link.book_path ~= nil
+            and canonical_path(session_link.book_path) == resolved_path
+        then
+            removed_session_links[key] = session_link
+            session_links[key] = nil
+        end
+
+        for path_key, session_path in pairs(session_paths) do
+            if session_path.book_path ~= nil
+                and canonical_path(session_path.book_path) == resolved_path
+            then
+                removed_session_paths[path_key] = session_path
+                session_paths[path_key] = nil
+            end
+        end
+    end
+
+    verified_links[key] = {
         book_path = book_path and canonical_path(book_path) or nil,
         book_md5 = book_md5,
         grimmory_id = grimmory_id,
     }
-    self.settings.data.newly_verified_links = links
-    return type(self.settings.write) == "function" and self.settings:write() == true
+    data.newly_verified_links = verified_links
+    data.session_only_links = session_links
+    data.session_only_paths = session_paths
+
+    if type(self.settings.write) == "function" and self.settings:write() == true then
+        return true
+    end
+
+    if previous_verified_link ~= nil then
+        verified_links[key] = previous_verified_link
+    else
+        verified_links[key] = nil
+    end
+    for session_key, session_link in pairs(removed_session_links) do
+        session_links[session_key] = session_link
+    end
+    for path_key, session_path in pairs(removed_session_paths) do
+        session_paths[path_key] = session_path
+    end
+    return false
+end
+
+function GrimmorySynchronize:clearSessionOnlyMarkersForVerifiedBook(book_id, book_path)
+    local data = self.settings and self.settings.data
+    if data == nil
+        or book_id == nil
+        or type(book_path) ~= "string"
+        or type(self.settings.write) ~= "function"
+    then
+        return false
+    end
+
+    local resolved_path = canonical_path(book_path)
+    local key = tostring(book_id)
+    local session_links = data.session_only_links or {}
+    local session_paths = data.session_only_paths or {}
+    local removed_session_link = nil
+    local removed_session_paths = {}
+
+    local session_link = session_links[key]
+    if session_link ~= nil
+        and session_link.book_path ~= nil
+        and canonical_path(session_link.book_path) == resolved_path
+    then
+        removed_session_link = session_link
+        session_links[key] = nil
+    end
+
+    for path_key, session_path in pairs(session_paths) do
+        if session_path.book_path ~= nil
+            and canonical_path(session_path.book_path) == resolved_path
+        then
+            removed_session_paths[path_key] = session_path
+            session_paths[path_key] = nil
+        end
+    end
+
+    if removed_session_link == nil and next(removed_session_paths) == nil then
+        return true
+    end
+
+    data.session_only_links = session_links
+    data.session_only_paths = session_paths
+    if self.settings:write() == true then
+        return true
+    end
+
+    if removed_session_link ~= nil then
+        session_links[key] = removed_session_link
+    end
+    for path_key, session_path in pairs(removed_session_paths) do
+        session_paths[path_key] = session_path
+    end
+    return false
 end
 
 function GrimmorySynchronize:isNewlyVerifiedBook(book_id, book_path, grimmory_id)
@@ -442,6 +543,13 @@ function GrimmorySynchronize:pushBookProgress(book_id, callback)
             -- A 404 is ambiguous (unknown hash or no progress), so it is not
             -- safe to treat the remote as empty and push blindly.
             logger:warn("Reading progress lookup was inconclusive; not pushing:", book_id)
+            callback({
+                state = "progress-inconclusive",
+                book_id = book_id,
+                book_path = progress.book_path,
+                session_only = true,
+                reason = "remote-hash-or-progress-unavailable",
+            })
             return
         end
 
@@ -1569,6 +1677,19 @@ function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
         -- Things were completely the same so we can delete the temp file
         logger:info("File is identical with Grimmory:", book_path, "-", temp_md5)
         util.removeFile(temp_path)
+        if session_only then
+            local current_partial_md5 = util.partialMD5(book_path)
+            if type(current_partial_md5) ~= "string"
+                or not self:markNewlyVerifiedBook(
+                    book_id,
+                    book_path,
+                    current_partial_md5,
+                    grimmory_id
+                )
+            then
+                return false, "Unable to persist verified book identity"
+            end
+        end
         return true, book_id
     end
 
@@ -1702,25 +1823,32 @@ function GrimmorySynchronize:pullBook(book, candidates)
         end
 
         local verified_download = self:isVerifiedBookLink(download_path, book.id)
+        local mark_newly_verified = not established_link and is_downloaded
         if not verified_download and session_only then
             if not self:markSessionOnlyBook(local_book_id, download_path, util.partialMD5(download_path)) then
                 error("Unable to persist session-only link; leaving book unlinked")
             end
-        elseif not established_link and is_downloaded
-            and not self:markNewlyVerifiedBook(
-                local_book_id,
-                download_path,
-                util.partialMD5(download_path),
-                book.id
-            )
-        then
-            error("Unable to persist verified book identity; leaving book unlinked")
         end
 
         if existing_grimmory_id == nil
             and not self.repository:linkBook(local_book_id, book.id)
         then
             error("Could not link book to Grimmory")
+        end
+
+        if mark_newly_verified then
+            if not self:markNewlyVerifiedBook(
+                local_book_id,
+                download_path,
+                util.partialMD5(download_path),
+                book.id
+            ) then
+                error("Unable to persist verified book identity; leaving book unlinked")
+            end
+        elseif verified_download
+            and not self:clearSessionOnlyMarkersForVerifiedBook(local_book_id, download_path)
+        then
+            error("Unable to clear stale session-only link after verifying book identity")
         end
 
         -- After we're done, if the book exists we should attach it

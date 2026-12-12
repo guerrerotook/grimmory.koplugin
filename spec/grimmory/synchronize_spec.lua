@@ -441,6 +441,34 @@ describe("GrimmorySynchronize", function()
             assert.is_not_nil(synchronize.settings.data.newly_verified_links["1"])
         end)
 
+        it("reports an inconclusive remote progress lookup without clearing verification", function()
+            fake_files = { ["/books/book.epub"] = "verified-content" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.newly_verified_links = {
+                ["1"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "verified-content",
+                    grimmory_id = 42,
+                },
+            }
+            synchronize.verifyRemoteBookFile = function() return true end
+            synchronize.reading_progress_manager.getRemoteProgressForBook = function()
+                return nil, nil, nil
+            end
+            local events = {}
+
+            synchronize:pushBookProgress(1, function(event)
+                table.insert(events, event)
+            end)
+
+            assert.are.equal(1, #events)
+            assert.are.equal("progress-inconclusive", events[1].state)
+            assert.is_true(events[1].session_only)
+            assert.are.equal("remote-hash-or-progress-unavailable", events[1].reason)
+            assert.is_not_nil(synchronize.settings.data.newly_verified_links["1"])
+            assert.spy(synchronize.reading_progress_manager.pushRemoteProgress).was_not.called()
+        end)
+
         it("preserves established-book push behavior when no remote progress exists", function()
             local synchronize = make_synchronize({})
             synchronize.reading_progress_manager.getRemoteProgressForBook = spy.new(function()
@@ -1145,6 +1173,48 @@ describe("GrimmorySynchronize", function()
             assert.is_false(restarted:isSessionOnlyLink(nil, "/downloads/copy.epub"))
         end)
 
+        it("clears stale session-only markers when the same row and path are verified", function()
+            fake_files = { ["/downloads/book.epub"] = "verified-content" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.session_only_links = {
+                ["1"] = {
+                    book_path = "/downloads/book.epub",
+                    book_md5 = "sideloaded-content",
+                },
+                ["2"] = {
+                    book_path = "/elsewhere/book.epub",
+                    book_md5 = "verified-content",
+                },
+            }
+            synchronize.settings.data.session_only_paths = {
+                ["/downloads/book.epub\nsideloaded-content"] = {
+                    book_path = "/downloads/book.epub",
+                    book_md5 = "sideloaded-content",
+                },
+                ["/elsewhere/book.epub\nverified-content"] = {
+                    book_path = "/elsewhere/book.epub",
+                    book_md5 = "verified-content",
+                },
+            }
+
+            assert.is_true(synchronize:markNewlyVerifiedBook(
+                1,
+                "/downloads/book.epub",
+                "verified-content",
+                42
+            ))
+
+            assert.is_false(synchronize:isSessionOnlyLink(1, "/downloads/book.epub"))
+            assert.is_nil(synchronize.settings.data.session_only_links["1"])
+            assert.is_nil(synchronize.settings.data.session_only_paths[
+                "/downloads/book.epub\nsideloaded-content"
+            ])
+            assert.is_not_nil(synchronize.settings.data.session_only_links["2"])
+            assert.is_not_nil(synchronize.settings.data.session_only_paths[
+                "/elsewhere/book.epub\nverified-content"
+            ])
+        end)
+
         it("does not pull progress or annotations for a persisted session-only link", function()
             fake_files = { ["/opds/book.epub"] = "hash" }
             local synchronize = make_annotation_synchronize({})
@@ -1225,6 +1295,54 @@ describe("GrimmorySynchronize", function()
             assert.is_false(ok)
             assert.are.equal("local", fake_files["/books/book.epub"])
             assert.is_nil(fake_files["/books/book.epub.tmp"])
+        end)
+
+        it("promotes an identical session-only refresh and retains timestamp protection", function()
+            fake_files = { ["/books/book.epub"] = "verified-content" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.session_only_links = {
+                ["1"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "old-content",
+                },
+            }
+            synchronize.settings.data.session_only_paths = {
+                ["/books/book.epub\nold-content"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "old-content",
+                    grimmory_id = 42,
+                },
+            }
+            synchronize.api.getBooks = function()
+                local yielded = false
+                return function()
+                    if yielded then return nil end
+                    yielded = true
+                    return { id = 42, primary_file = { filename = "book.epub" } }
+                end
+            end
+            synchronize.downloadBook = function(_, _, path)
+                fake_files[path] = "verified-content"
+                return true
+            end
+            synchronize.verifyRemoteBookFile = function() return true end
+            synchronize.reading_progress_manager.getRemoteProgressForBook = function()
+                return nil, nil, { end_time = 3000 }
+            end
+
+            local ok = synchronize:refreshBook("/books/book.epub", 1, 42)
+
+            assert.is_true(ok)
+            assert.is_false(synchronize:isSessionOnlyLink(1, "/books/book.epub"))
+            assert.is_true(synchronize:isNewlyVerifiedBook(1, "/books/book.epub", 42))
+            assert.is_nil(synchronize.settings.data.session_only_paths[
+                "/books/book.epub\nold-content"
+            ])
+
+            synchronize:pushBookProgress(1, function() end)
+
+            assert.spy(synchronize.reading_progress_manager.pushRemoteProgress).was_not.called()
+            assert.is_not_nil(synchronize.settings.data.newly_verified_links["1"])
         end)
 
         it("never cleans an unmarked sideloaded file", function()
