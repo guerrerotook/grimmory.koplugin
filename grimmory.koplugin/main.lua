@@ -488,6 +488,11 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
         local last_progress_step = 0
         local session_count = 0
         local session_error_count = 0
+        local session_unlinked_count = 0
+        local progress_inconclusive_count = 0
+        local book_linked_count = 0
+        local book_session_only_count = 0
+        local book_link_error_count = 0
         local book_download_count = 0
         local book_refresh_count = 0
         local book_error_count = 0
@@ -562,6 +567,17 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     session_count = session_count + 1
                 elseif progress.state == "session-error" then
                     session_error_count = session_error_count + 1
+                elseif progress.state == "session-unlinked" then
+                    session_unlinked_count = session_unlinked_count + 1
+                elseif progress.state == "progress-inconclusive" then
+                    progress_inconclusive_count = progress_inconclusive_count + 1
+                elseif progress.state == "book-linked" then
+                    book_linked_count = book_linked_count + 1
+                    if progress.session_only then
+                        book_session_only_count = book_session_only_count + 1
+                    end
+                elseif progress.state == "book-link-error" then
+                    book_link_error_count = book_link_error_count + 1
                 elseif progress.state == "book-downloaded" then
                     book_download_count = book_download_count + 1
 
@@ -584,6 +600,13 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     book_upload_error_count = book_upload_error_count + 1
                 elseif progress.state == "book-pull-metadata" then
                     book_refresh_count = book_refresh_count + 1
+                end
+
+                if progress.session_only
+                    and progress.state ~= "book-linked"
+                    and progress.state ~= "progress-inconclusive"
+                then
+                    book_session_only_count = book_session_only_count + 1
                 end
             end
         )
@@ -655,6 +678,34 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
 
             if session_error_count > 0 then
                 table.insert(message, T(_("%1 session(s) failed"), session_error_count))
+            end
+
+            if session_unlinked_count > 0 then
+                table.insert(message, T(
+                    _("%1 book(s) not linked; reading activity not synced"), session_unlinked_count
+                ))
+            end
+
+            if progress_inconclusive_count > 0 then
+                table.insert(message, T(
+                    _("%1 book(s) progress is session-only; Grimmory could not confirm the hash or remote progress"),
+                    progress_inconclusive_count
+                ))
+            end
+
+            if book_linked_count > 0 then
+                table.insert(message, T(_("%1 book(s) linked to Grimmory"), book_linked_count))
+            end
+
+            if book_session_only_count > 0 then
+                table.insert(message, T(
+                    _("%1 book(s) linked for reading sessions only; progress and annotations were left unchanged"),
+                    book_session_only_count
+                ))
+            end
+
+            if book_link_error_count > 0 then
+                table.insert(message, _("Automatic book linking encountered errors"))
             end
 
             if book_download_count > 0 then

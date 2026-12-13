@@ -22,17 +22,40 @@ package.preload["readcollection"] = function()
     return {
         coll = {},
         coll_settings = {},
+        write = function() end,
     }
 end
 
+local fake_files = {}
+local fake_full_hashes = {}
+
 package.preload["ffi/MD5"] = function()
     return {
-        sum = function() return "" end,
+        sum = function(path) return fake_full_hashes[path] or fake_files[path] or "" end,
+        sumFile = function(path) return fake_full_hashes[path] or fake_files[path] or "" end,
+    }
+end
+
+package.preload["ffi/util"] = function()
+    return {
+        realpath = function(path) return path end,
     }
 end
 
 package.preload["util"] = function()
-    return {}
+    return {
+        fileExists = function(path) return fake_files[path] ~= nil end,
+        partialMD5 = function(path) return fake_files[path] end,
+        getSafeFilename = function(filename) return filename end,
+        getFileNameSuffix = function(path) return path:match("%.([^%.\\/]+)$") end,
+        removeFile = function(path) fake_files[path] = nil return true end,
+        makePath = function() return true end,
+        findFiles = function(_, callback)
+            for path in pairs(fake_files) do
+                callback(path)
+            end
+        end,
+    }
 end
 
 package.preload["gettext"] = function()
@@ -68,7 +91,12 @@ end
 ---@return GrimmorySynchronize
 local function make_synchronize(sessions, api_overrides, settings_overrides)
     local settings = {
+        data = {},
+        write = function() return true end,
         getSyncReadingSessions = function() return true end,
+        getSyncReadingProgress = function() return true end,
+        getDownloadsBooks = function() return true end,
+        getDownloadRemoveBooks = function() return false end,
         getSessionThresholdSeconds = function() return 30 end,
         getSessionThresholdPages = function() return 0 end,
     }
@@ -87,12 +115,38 @@ local function make_synchronize(sessions, api_overrides, settings_overrides)
     end
 
     local repository = {
+        getUnlinkedBooks = spy.new(function() return true, {} end),
         getPendingSessions = function() return sessions end,
         updateBookSyncTimestamp = spy.new(function() end),
+        getReadingProgress = spy.new(function()
+            return true, {
+                book_path = "/books/book.epub",
+                book_md5 = "md5",
+                end_time = 2000,
+                end_progress = 20,
+            }
+        end),
+        getBookSyncTimestamp = spy.new(function() return true, nil end),
+        findBookById = spy.new(function()
+            return true, {
+                id = 1,
+                book_path = "/books/book.epub",
+                book_md5 = "md5",
+                grimmory_id = 42,
+            }
+        end),
     }
 
     local reading_annotations = {
         resolveXPointersToCFI = spy.new(function() return {} end),
+    }
+
+    local reading_progress_manager = {
+        getRemoteProgressForBook = spy.new(function()
+            return nil, nil, { end_time = 1000 }
+        end),
+        applyProgress = spy.new(function() end),
+        pushRemoteProgress = spy.new(function() return true end),
     }
 
     return GrimmorySynchronize:new({
@@ -100,12 +154,114 @@ local function make_synchronize(sessions, api_overrides, settings_overrides)
         api = api,
         repository = repository,
         reading_annotations = reading_annotations,
+        reading_progress_manager = reading_progress_manager,
     })
+end
+
+local function make_link_synchronize(books, remote_books)
+    fake_files = {}
+    fake_full_hashes = {}
+    for _, book in ipairs(books) do
+        fake_files[book.book_path] = book.book_md5
+    end
+
+    local synchronize = make_synchronize({}, nil, {
+        getSyncReadingProgress = function() return false end,
+        getSyncAnnotations = function() return false end,
+        getDownloadDirectory = function() return "/downloads" end,
+    })
+    local repository = synchronize.repository
+    repository.getUnlinkedBooks = spy.new(function(_, with_events)
+        local results = {}
+        for _, book in ipairs(books) do
+            if not book.grimmory_id and (not with_events or book.has_events) then
+                table.insert(results, book)
+            end
+        end
+        return true, results
+    end)
+    repository.upsertBook = spy.new(function(_, path, grimmory_id)
+        for _, book in ipairs(books) do
+            if book.book_path == path then
+                book.grimmory_id = grimmory_id
+                return true, book.id, grimmory_id
+            end
+        end
+        error("Unexpected book path")
+    end)
+    repository.linkBook = spy.new(function(_, book_id, grimmory_id)
+        for _, book in ipairs(books) do
+            if book.id == book_id then
+                book.grimmory_id = grimmory_id
+                return true
+            end
+        end
+        error("Unexpected book ID")
+    end)
+    repository.getBooksPendingSync = function()
+        local results = {}
+        for _, book in ipairs(books) do
+            if book.grimmory_id and book.has_events then
+                table.insert(results, book.id)
+            end
+        end
+        return results
+    end
+    repository.getPendingSessions = function(_, book_id)
+        for _, book in ipairs(books) do
+            if book.id == book_id then
+                return { make_session({ book_path = book.book_path, grimmory_id = book.grimmory_id }) }
+            end
+        end
+        return {}
+    end
+    repository.findBooksByGrimmoryId = function(_, grimmory_id)
+        local results = {}
+        for _, book in ipairs(books) do
+            if book.grimmory_id == grimmory_id then
+                table.insert(results, book)
+            end
+        end
+        return true, results
+    end
+    synchronize.api.getBooks = spy.new(function()
+        local index = 0
+        return function()
+            index = index + 1
+            return (remote_books or {})[index]
+        end
+    end)
+    synchronize.doc_metadata = {
+        getIdentifiers = spy.new(function(_, path)
+            for _, book in ipairs(books) do
+                if book.book_path == path then
+                    if book.catalog_id then
+                        return { isbn13 = tostring(book.catalog_id) }
+                    end
+
+                    return {}
+                end
+            end
+
+            return {}
+        end),
+        isBook = spy.new(function(_, path, remote_book)
+            for _, book in ipairs(books) do
+                if book.book_path == path then
+                    return book.catalog_id == remote_book.id
+                end
+            end
+            return false
+        end),
+    }
+    return synchronize
 end
 
 ---@return GrimmorySynchronize
 local function make_annotation_synchronize(local_annotations, modified_ids, api_overrides, settings_overrides)
     local settings = {
+        data = {},
+        write = function() return true end,
         getSyncAnnotations = function() return true end,
     }
 
@@ -143,6 +299,192 @@ local function make_annotation_synchronize(local_annotations, modified_ids, api_
 end
 
 describe("GrimmorySynchronize", function()
+    describe("pullBookProgress", function()
+        it("preserves newer local events after a failed push", function()
+            fake_files = { ["/books/book.epub"] = "partial" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.newly_verified_links = {
+                ["1"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "partial",
+                    grimmory_id = 42,
+                },
+            }
+            synchronize.verifyRemoteBookFile = function() return true end
+            synchronize.reading_progress_manager.getRemoteProgressForBook = spy.new(function()
+                return nil, nil, { end_time = 1000, book_path = "/books/book.epub" }
+            end)
+            synchronize.reading_progress_manager.getLocalProgressForBook = function()
+                return { end_time = 2000 }
+            end
+            synchronize.reading_progress_manager.applyProgress = spy.new(function() end)
+
+            synchronize:pullBookProgress("/books/book.epub", 42, 1, true)
+
+            assert.spy(synchronize.reading_progress_manager.applyProgress).was_not.called()
+        end)
+
+        it("preserves a reused book sidecar when its timestamp is unknown", function()
+            fake_files = { ["/books/book.epub"] = "partial" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.newly_verified_links = {
+                ["1"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "partial",
+                    grimmory_id = 42,
+                },
+            }
+            synchronize.verifyRemoteBookFile = function() return true end
+            synchronize.doc_metadata = {
+                getDocSettings = function()
+                    return {
+                        readSetting = function(_, key)
+                            if key == "percent_finished" then return 0.6 end
+                        end,
+                    }
+                end,
+            }
+
+            synchronize:pullBookProgress("/books/book.epub", 42, 1, true)
+
+            assert.spy(synchronize.reading_progress_manager.getRemoteProgressForBook).was_not.called()
+            assert.spy(synchronize.reading_progress_manager.applyProgress).was_not.called()
+        end)
+
+        it("does not pull progress when local repository state cannot be read", function()
+            fake_files = { ["/books/book.epub"] = "partial" }
+            local synchronize = make_synchronize({})
+            synchronize.repository.getReadingProgress = spy.new(function()
+                return false, nil
+            end)
+            synchronize.reading_progress_manager.getRemoteProgressForBook = spy.new(function()
+                return nil, nil, { end_time = 1000 }
+            end)
+
+            synchronize:pullBookProgress("/books/book.epub", 42, 1, true)
+
+            assert.spy(synchronize.repository.getReadingProgress).was.called_with(synchronize.repository, 1)
+            assert.spy(synchronize.reading_progress_manager.getRemoteProgressForBook).was_not.called()
+            assert.spy(synchronize.reading_progress_manager.applyProgress).was_not.called()
+        end)
+
+        it("preserves a reused book with newer local repository events", function()
+            fake_files = { ["/books/book.epub"] = "partial" }
+            local synchronize = make_synchronize({})
+            synchronize.repository.getReadingProgress = spy.new(function()
+                return true, { end_time = 2000 }
+            end)
+            synchronize.reading_progress_manager.getRemoteProgressForBook = spy.new(function()
+                return nil, nil, { end_time = 1000 }
+            end)
+
+            synchronize:pullBookProgress("/books/book.epub", 42, 1, true)
+
+            assert.spy(synchronize.reading_progress_manager.applyProgress).was_not.called()
+        end)
+    end)
+
+    describe("pushBookProgress", function()
+        it("does not push progress for a session-only link", function()
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.session_only_links = {
+                ["1"] = { book_path = "/books/book.epub", book_md5 = "md5" },
+            }
+
+            synchronize:pushBookProgress(1, function() end)
+
+            assert.spy(synchronize.repository.getReadingProgress).was_not.called()
+            assert.spy(synchronize.reading_progress_manager.pushRemoteProgress).was_not.called()
+        end)
+
+        it("rechecks a newly verified link when remote progress is newer across syncs", function()
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.newly_verified_links = {
+                ["1"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "md5",
+                    grimmory_id = 42,
+                },
+            }
+            synchronize.verifyRemoteBookFile = function() return true end
+            synchronize.reading_progress_manager.getRemoteProgressForBook = spy.new(function()
+                return nil, nil, { end_time = 3000 }
+            end)
+
+            synchronize:pushBookProgress(1, function() end)
+            synchronize:pushBookProgress(1, function() end)
+
+            assert.spy(synchronize.reading_progress_manager.pushRemoteProgress).was_not.called()
+            assert.spy(synchronize.repository.updateBookSyncTimestamp).was_not.called()
+            assert.is_not_nil(synchronize.settings.data.newly_verified_links["1"])
+            assert.spy(synchronize.reading_progress_manager.getRemoteProgressForBook).was.called(2)
+        end)
+
+        it("does not advance progress state when a verified-link push fails", function()
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.newly_verified_links = {
+                ["1"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "md5",
+                    grimmory_id = 42,
+                },
+            }
+            synchronize.verifyRemoteBookFile = function() return true end
+            synchronize.reading_progress_manager.getRemoteProgressForBook = function()
+                return nil, nil, { end_time = 1000 }
+            end
+            synchronize.reading_progress_manager.pushRemoteProgress = spy.new(function() return false end)
+
+            synchronize:pushBookProgress(1, function() end)
+
+            assert.spy(synchronize.repository.updateBookSyncTimestamp).was_not.called()
+            assert.is_not_nil(synchronize.settings.data.newly_verified_links["1"])
+        end)
+
+        it("reports an inconclusive remote progress lookup without clearing verification", function()
+            fake_files = { ["/books/book.epub"] = "verified-content" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.newly_verified_links = {
+                ["1"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "verified-content",
+                    grimmory_id = 42,
+                },
+            }
+            synchronize.verifyRemoteBookFile = function() return true end
+            synchronize.reading_progress_manager.getRemoteProgressForBook = function()
+                return nil, nil, nil
+            end
+            local events = {}
+
+            synchronize:pushBookProgress(1, function(event)
+                table.insert(events, event)
+            end)
+
+            assert.are.equal(1, #events)
+            assert.are.equal("progress-inconclusive", events[1].state)
+            assert.is_true(events[1].session_only)
+            assert.are.equal("remote-hash-or-progress-unavailable", events[1].reason)
+            assert.is_not_nil(synchronize.settings.data.newly_verified_links["1"])
+            assert.spy(synchronize.reading_progress_manager.pushRemoteProgress).was_not.called()
+        end)
+
+        it("preserves established-book push behavior when no remote progress exists", function()
+            local synchronize = make_synchronize({})
+            synchronize.reading_progress_manager.getRemoteProgressForBook = spy.new(function()
+                return nil, nil, nil
+            end)
+
+            synchronize:pushBookProgress(1, function() end)
+
+            assert.spy(synchronize.reading_progress_manager.getRemoteProgressForBook).was_not.called()
+            assert.spy(synchronize.reading_progress_manager.pushRemoteProgress).was.called(1)
+            assert.spy(synchronize.repository.updateBookSyncTimestamp).was.called_with(
+                synchronize.repository, 1, "progress", 2000
+            )
+        end)
+    end)
+
     describe("pushBookAnnotations", function()
         it("updates annotations that were modified locally", function()
             local synchronize = make_annotation_synchronize(
@@ -295,6 +637,25 @@ describe("GrimmorySynchronize", function()
     end)
 
     describe("pushBookSessions", function()
+        it("reports an unlinked book once and keeps all its sessions pending", function()
+            local first = make_session({ end_time = 1010 })
+            local second = make_session({ start_time = 3000, end_time = 4000 })
+            first.grimmory_id = nil
+            second.grimmory_id = nil
+            local synchronize = make_synchronize({ first, second })
+            local callback = spy.new(function() end)
+
+            synchronize:pushBookSessions(1, callback)
+
+            assert.spy(callback).was.called(1)
+            assert.spy(callback).was.called_with({
+                state = "session-unlinked",
+                bookPath = "/books/book.epub",
+            })
+            assert.spy(synchronize.api.recordSession).was_not.called()
+            assert.spy(synchronize.repository.updateBookSyncTimestamp).was_not.called()
+        end)
+
         it("sends the book type derived from the book path", function()
             local synchronize = make_synchronize({
                 make_session({ book_path = "/books/comic.cbz" })
@@ -479,6 +840,538 @@ describe("GrimmorySynchronize", function()
             synchronize:pushBookSessions(1, function() end)
 
             assert.spy(synchronize.api.recordSession).was_not.called()
+        end)
+    end)
+
+    describe("automatic book linking", function()
+        it("streams the catalog once and stops as soon as every book is linked", function()
+            local books = {
+                { id = 1, book_path = "/a.epub", book_md5 = "a", catalog_id = 10, has_events = true },
+                { id = 2, book_path = "/b.epub", book_md5 = "b", catalog_id = 20, has_events = true },
+            }
+            local synchronize = make_link_synchronize(books)
+            local iterator_calls = 0
+            synchronize.api.getBooks = spy.new(function()
+                return function()
+                    iterator_calls = iterator_calls + 1
+                    assert.is_true(iterator_calls <= 2)
+                    return {
+                        id = iterator_calls * 10,
+                        metadata = { isbn13 = tostring(iterator_calls * 10) },
+                    }
+                end
+            end)
+            local events = {}
+
+            synchronize:associateUnlinkedBooks(function(event) table.insert(events, event) end)
+
+            assert.spy(synchronize.api.getBooks).was.called(1)
+            assert.spy(synchronize.doc_metadata.getIdentifiers).was.called(2)
+            assert.are.equal(2, iterator_calls)
+            assert.are.equal(10, books[1].grimmory_id)
+            assert.are.equal(20, books[2].grimmory_id)
+            assert.are.same({
+                {
+                    state = "book-linked",
+                    book_id = 1,
+                    book_path = "/a.epub",
+                    grimmory_id = 10,
+                    session_only = true,
+                },
+                {
+                    state = "book-linked",
+                    book_id = 2,
+                    book_path = "/b.epub",
+                    grimmory_id = 20,
+                    session_only = true,
+                },
+            }, events)
+        end)
+
+        it("syncs newly linked history using its existing book ID even with an older path spelling", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/books/../book.epub", book_md5 = "a", catalog_id = 10, has_events = true },
+            }, { { id = 10, metadata = { isbn13 = "10" } } })
+
+            synchronize:pushAllPendingBookMetadata(function() end)
+
+            assert.spy(synchronize.repository.linkBook).was.called_with(synchronize.repository, 1, 10)
+            assert.spy(synchronize.repository.upsertBook).was_not.called()
+            assert.spy(synchronize.api.recordSession).was.called_with(
+                synchronize.api, 10, 1000, 2000, 10, 20, "10", "20", "EPUB"
+            )
+            assert.spy(synchronize.repository.updateBookSyncTimestamp).was.called_with(
+                synchronize.repository, 1, "sessions", 2000
+            )
+        end)
+
+        it("reports unmatched, missing and changed books without consuming their history", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/unknown.epub", book_md5 = "a", has_events = true },
+                { id = 2, book_path = "/missing.epub", book_md5 = "b", catalog_id = 10, has_events = true },
+                { id = 3, book_path = "/changed.epub", book_md5 = "c", catalog_id = 10, has_events = true },
+            }, { { id = 10 } })
+            fake_files["/missing.epub"] = nil
+            fake_files["/changed.epub"] = "replacement"
+            local events = {}
+
+            synchronize:associateUnlinkedBooks(function(event) table.insert(events, event) end)
+
+            assert.are.same({
+                { state = "session-unlinked", bookPath = "/missing.epub" },
+                { state = "session-unlinked", bookPath = "/changed.epub" },
+                { state = "session-unlinked", bookPath = "/unknown.epub" },
+            }, events)
+            assert.spy(synchronize.repository.upsertBook).was_not.called()
+            assert.spy(synchronize.repository.linkBook).was_not.called()
+            assert.spy(synchronize.repository.updateBookSyncTimestamp).was_not.called()
+            assert.spy(synchronize.doc_metadata.getIdentifiers).was.called(1)
+        end)
+
+        it("does not fetch the catalog when no unlinked books have reading activity", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/book.epub", book_md5 = "a" },
+            })
+
+            synchronize:associateUnlinkedBooks(function() error("Unexpected progress") end)
+
+            assert.spy(synchronize.api.getBooks).was_not.called()
+        end)
+
+        it("does not fetch the catalog for books without usable identifiers", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/book.epub", book_md5 = "a", has_events = true },
+            })
+            local events = {}
+
+            synchronize:associateUnlinkedBooks(function(event) table.insert(events, event) end)
+
+            assert.spy(synchronize.api.getBooks).was_not.called()
+            assert.are.same({ { state = "session-unlinked", bookPath = "/book.epub" } }, events)
+        end)
+
+        it("preserves first-available ISBN matching semantics", function()
+            local books = {
+                { id = 1, book_path = "/book.epub", book_md5 = "a", has_events = true },
+            }
+            local synchronize = make_link_synchronize(books, {
+                { id = 10, metadata = { isbn10 = "second-isbn", isbn13 = "different-isbn" } },
+            })
+            synchronize.doc_metadata.getIdentifiers = function()
+                return {
+                    isbn13 = "first-isbn",
+                    isbn10 = "second-isbn",
+                }
+            end
+            local events = {}
+
+            synchronize:associateUnlinkedBooks(function(event) table.insert(events, event) end)
+
+            assert.is_nil(books[1].grimmory_id)
+            assert.are.same({ { state = "session-unlinked", bookPath = "/book.epub" } }, events)
+        end)
+
+        it("keeps cross-format ISBN matches for session attribution", function()
+            local books = {
+                { id = 1, book_path = "/local/book.azw3", book_md5 = "a", catalog_id = 10, has_events = true },
+            }
+            local synchronize = make_link_synchronize(books, {
+                {
+                    id = 10,
+                    metadata = { isbn13 = "10" },
+                    primary_file = { filename = "book.epub" },
+                },
+            })
+            local events = {}
+
+            synchronize:associateUnlinkedBooks(function(event) table.insert(events, event) end)
+
+            assert.are.equal(10, books[1].grimmory_id)
+            assert.are.same("book-linked", events[1].state)
+            assert.is_true(events[1].session_only)
+        end)
+
+        it("does not link until the session-only marker was persisted", function()
+            local books = {
+                { id = 1, book_path = "/book.epub", book_md5 = "a", catalog_id = 10, has_events = true },
+            }
+            local synchronize = make_link_synchronize(books, {
+                { id = 10, metadata = { isbn13 = "10" } },
+            })
+            synchronize.settings.write = function() return false end
+            local events = {}
+
+            synchronize:associateUnlinkedBooks(function(event) table.insert(events, event) end)
+
+            assert.spy(synchronize.repository.linkBook).was_not.called()
+            assert.is_nil(books[1].grimmory_id)
+            assert.are.equal("book-link-error", events[1].state)
+        end)
+
+        it("reports failed associations instead of claiming the book was linked", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/book.epub", book_md5 = "a", catalog_id = 10, has_events = true },
+            }, { { id = 10, metadata = { isbn13 = "10" } } })
+            synchronize.repository.linkBook = function() return false end
+            local events = {}
+
+            synchronize:associateUnlinkedBooks(function(event) table.insert(events, event) end)
+
+            assert.are.same({ { state = "book-link-error", book_path = "/book.epub" } }, events)
+        end)
+
+        it("keeps identifierless history unlinked while syncing linked books", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/unlinked.epub", book_md5 = "a", has_events = true },
+                { id = 2, book_path = "/linked.epub", book_md5 = "b", grimmory_id = 20, has_events = true },
+            })
+            synchronize.api.getBooks = function()
+                return function() error("Catalog unavailable") end
+            end
+            local states = {}
+
+            synchronize:pushAllPendingBookMetadata(function(event) table.insert(states, event.state) end)
+
+            assert.are.same({ "session-unlinked", "session-recorded", "push-book-metadata" }, states)
+            assert.spy(synchronize.api.recordSession).was.called_with(
+                synchronize.api, 20, 1000, 2000, 10, 20, "10", "20", "EPUB"
+            )
+        end)
+
+        it("does not attempt automatic linking when session and progress sync are disabled", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/book.epub", book_md5 = "a", has_events = true },
+            })
+            synchronize.settings.getSyncReadingSessions = function() return false end
+
+            synchronize:pushAllPendingBookMetadata(function() end)
+
+            assert.spy(synchronize.repository.getUnlinkedBooks).was_not.called()
+            assert.spy(synchronize.api.getBooks).was_not.called()
+        end)
+    end)
+
+    describe("reusing local books", function()
+        it("verifies new file associations by comparing full bytes from the book ID", function()
+            fake_files = { ["/local/book.epub"] = "same-bytes" }
+            local synchronize = make_synchronize({})
+            synchronize.downloadBook = spy.new(function(_, grimmory_id, path)
+                assert.are.equal(10, grimmory_id)
+                fake_files[path] = "same-bytes"
+                return true
+            end)
+
+            assert.is_true(synchronize:verifyRemoteBookFile("/local/book.epub", 10))
+            assert.is_true(synchronize:verifyRemoteBookFile("/local/book.epub", 10))
+            assert.spy(synchronize.downloadBook).was.called(1)
+
+            synchronize.downloadBook = function(_, _, path)
+                fake_files[path] = "different-bytes"
+                return true
+            end
+            assert.is_false(synchronize:verifyRemoteBookFile("/local/book.epub", 11))
+            assert.is_nil(fake_files["/local/book.epub.grimmory-verify.tmp"])
+        end)
+
+        it("reuses and links a differently named local book without downloading it", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/opds/renamed.epub", book_md5 = "a", catalog_id = 10 },
+            })
+            synchronize.downloadBook = spy.new(function() error("Unexpected download") end)
+            synchronize.associateWithShelves = function() end
+            synchronize.pullBookProgress = function() end
+
+            assert.are.equal(
+                "/opds/renamed.epub",
+                synchronize:getBookDownloadPath({
+                    id = 10,
+                    primary_file = { filename = "remote.epub" },
+                    metadata = { isbn13 = "10" },
+                })
+            )
+
+            local path, downloaded = synchronize:pullBook({
+                id = 10,
+                primary_file = { filename = "remote.epub" },
+                metadata = { isbn13 = "10" },
+            })
+
+            assert.are.equal("/opds/renamed.epub", path)
+            assert.is_false(downloaded)
+            assert.spy(synchronize.downloadBook).was_not.called()
+            assert.spy(synchronize.repository.upsertBook).was.called_with(
+                synchronize.repository, "/opds/renamed.epub", nil
+            )
+            assert.is_true(synchronize:isSessionOnlyLink(nil, "/opds/renamed.epub"))
+        end)
+
+        it("ignores missing, changed and nonmatching files when selecting a download path", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/missing.epub", book_md5 = "a", catalog_id = 10 },
+                { id = 2, book_path = "/changed.epub", book_md5 = "b", catalog_id = 10 },
+                { id = 3, book_path = "/other.epub", book_md5 = "c", catalog_id = 20 },
+            })
+            fake_files["/missing.epub"] = nil
+            fake_files["/changed.epub"] = "replacement"
+
+            local path = synchronize:getBookDownloadPath({
+                id = 10, primary_file = { filename = "remote.epub" },
+            })
+
+            assert.are.equal("/downloads/remote.epub", path)
+            assert.spy(synchronize.doc_metadata.getIdentifiers).was.called(1)
+        end)
+
+        it("does not reuse a matching identifier when the file formats differ", function()
+            local synchronize = make_link_synchronize({
+                { id = 1, book_path = "/opds/renamed.azw3", book_md5 = "a", catalog_id = 10 },
+            })
+
+            local path = synchronize:getBookDownloadPath({
+                id = 10,
+                primary_file = { filename = "remote.epub" },
+                metadata = { isbn13 = "10" },
+            })
+
+            assert.are.equal("/downloads/remote.epub", path)
+        end)
+
+        it("persists managed ownership only for unchanged plugin downloads", function()
+            fake_files = { ["/downloads/book.epub"] = "partial" }
+            fake_full_hashes = { ["/downloads/book.epub"] = "full" }
+            local synchronize = make_synchronize({}, nil, {
+                data = {},
+                write = function() return true end,
+            })
+
+            assert.is_true(synchronize:markManagedDownload("/downloads/book.epub", 10))
+            assert.is_true(synchronize:isManagedDownload("/downloads/book.epub"))
+
+            fake_full_hashes["/downloads/book.epub"] = "changed-full-hash"
+            assert.is_false(synchronize:isManagedDownload("/downloads/book.epub"))
+            assert.is_nil(synchronize.settings.data.managed_downloads["/downloads/book.epub"])
+        end)
+
+        it("keeps session-only markers path-specific across restart state", function()
+            fake_files = {
+                ["/opds/book.epub"] = "same-content",
+                ["/downloads/copy.epub"] = "same-content",
+            }
+            local persisted_data = {}
+            local settings = {
+                data = persisted_data,
+                write = function() return true end,
+            }
+            local synchronize = GrimmorySynchronize:new({ settings = settings })
+
+            assert.is_true(synchronize:markSessionOnlyPath("/opds/book.epub", nil, 10))
+
+            local restarted = GrimmorySynchronize:new({
+                settings = { data = persisted_data, write = function() return true end },
+            })
+            assert.is_true(restarted:isSessionOnlyLink(nil, "/opds/book.epub"))
+            assert.is_false(restarted:isSessionOnlyLink(nil, "/downloads/copy.epub"))
+        end)
+
+        it("clears stale session-only markers when the same row and path are verified", function()
+            fake_files = { ["/downloads/book.epub"] = "verified-content" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.session_only_links = {
+                ["1"] = {
+                    book_path = "/downloads/book.epub",
+                    book_md5 = "sideloaded-content",
+                },
+                ["2"] = {
+                    book_path = "/elsewhere/book.epub",
+                    book_md5 = "verified-content",
+                },
+            }
+            synchronize.settings.data.session_only_paths = {
+                ["/downloads/book.epub\nsideloaded-content"] = {
+                    book_path = "/downloads/book.epub",
+                    book_md5 = "sideloaded-content",
+                },
+                ["/elsewhere/book.epub\nverified-content"] = {
+                    book_path = "/elsewhere/book.epub",
+                    book_md5 = "verified-content",
+                },
+            }
+
+            assert.is_true(synchronize:markNewlyVerifiedBook(
+                1,
+                "/downloads/book.epub",
+                "verified-content",
+                42
+            ))
+
+            assert.is_false(synchronize:isSessionOnlyLink(1, "/downloads/book.epub"))
+            assert.is_nil(synchronize.settings.data.session_only_links["1"])
+            assert.is_nil(synchronize.settings.data.session_only_paths[
+                "/downloads/book.epub\nsideloaded-content"
+            ])
+            assert.is_not_nil(synchronize.settings.data.session_only_links["2"])
+            assert.is_not_nil(synchronize.settings.data.session_only_paths[
+                "/elsewhere/book.epub\nverified-content"
+            ])
+        end)
+
+        it("does not pull progress or annotations for a persisted session-only link", function()
+            fake_files = { ["/opds/book.epub"] = "hash" }
+            local synchronize = make_annotation_synchronize({})
+            assert.is_true(synchronize:markSessionOnlyBook(1, "/opds/book.epub", "hash"))
+            synchronize.settings.getSyncReadingProgress = function() return true end
+            synchronize.reading_progress_manager = {
+                getRemoteProgressForBook = spy.new(function() error("Unexpected progress lookup") end),
+                applyProgress = spy.new(function() end),
+            }
+
+            synchronize:pullBookProgress("/opds/book.epub")
+            synchronize:synchronizeBookAnnotations("/opds/book.epub", 10)
+
+            assert.spy(synchronize.reading_progress_manager.getRemoteProgressForBook).was_not.called()
+            assert.spy(synchronize.api.getAnnotations).was_not.called()
+            assert.spy(synchronize.reading_annotations.applyAnnotations).was_not.called()
+        end)
+
+        it("does not overwrite a colliding fallback path", function()
+            local synchronize = make_link_synchronize({})
+            fake_files["/downloads/downloaded-10.epub"] = "unrelated"
+            fake_files["/downloads/remote.epub"] = "unrelated-primary"
+            synchronize.settings.getDownloadDirectory = function() return "/downloads" end
+
+            assert.has_error(function()
+                synchronize:getBookDownloadPath({
+                    id = 10,
+                    primary_file = { filename = "remote.epub" },
+                    metadata = { isbn13 = "10" },
+                })
+            end, "Download path already exists and could not be verified: /downloads/downloaded-10.epub")
+        end)
+
+        it("refuses to refresh a session-only link when remote format differs", function()
+            fake_files = { ["/books/book.epub"] = "local" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.session_only_links = {
+                ["1"] = { book_path = "/books/book.epub", book_md5 = "local" },
+            }
+            synchronize.api.getBooks = function()
+                local yielded = false
+                return function()
+                    if yielded then return nil end
+                    yielded = true
+                    return { id = 42, primary_file = { filename = "book.azw3" } }
+                end
+            end
+            synchronize.downloadBook = spy.new(function() return true end)
+
+            local ok = synchronize:refreshBook("/books/book.epub", 1, 42)
+
+            assert.is_false(ok)
+            assert.spy(synchronize.downloadBook).was_not.called()
+            assert.are.equal("local", fake_files["/books/book.epub"])
+        end)
+
+        it("preserves a session-only file when same-format refresh bytes differ", function()
+            fake_files = { ["/books/book.epub"] = "local" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.session_only_links = {
+                ["1"] = { book_path = "/books/book.epub", book_md5 = "local" },
+            }
+            synchronize.api.getBooks = function()
+                local yielded = false
+                return function()
+                    if yielded then return nil end
+                    yielded = true
+                    return { id = 42, primary_file = { filename = "book.epub" } }
+                end
+            end
+            synchronize.downloadBook = function(_, _, path)
+                fake_files[path] = "remote"
+                return true
+            end
+
+            local ok = synchronize:refreshBook("/books/book.epub", 1, 42)
+
+            assert.is_false(ok)
+            assert.are.equal("local", fake_files["/books/book.epub"])
+            assert.is_nil(fake_files["/books/book.epub.tmp"])
+        end)
+
+        it("promotes an identical session-only refresh and retains timestamp protection", function()
+            fake_files = { ["/books/book.epub"] = "verified-content" }
+            local synchronize = make_synchronize({})
+            synchronize.settings.data.session_only_links = {
+                ["1"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "old-content",
+                },
+            }
+            synchronize.settings.data.session_only_paths = {
+                ["/books/book.epub\nold-content"] = {
+                    book_path = "/books/book.epub",
+                    book_md5 = "old-content",
+                    grimmory_id = 42,
+                },
+            }
+            synchronize.api.getBooks = function()
+                local yielded = false
+                return function()
+                    if yielded then return nil end
+                    yielded = true
+                    return { id = 42, primary_file = { filename = "book.epub" } }
+                end
+            end
+            synchronize.downloadBook = function(_, _, path)
+                fake_files[path] = "verified-content"
+                return true
+            end
+            synchronize.verifyRemoteBookFile = function() return true end
+            synchronize.reading_progress_manager.getRemoteProgressForBook = function()
+                return nil, nil, { end_time = 3000 }
+            end
+
+            local ok = synchronize:refreshBook("/books/book.epub", 1, 42)
+
+            assert.is_true(ok)
+            assert.is_false(synchronize:isSessionOnlyLink(1, "/books/book.epub"))
+            assert.is_true(synchronize:isNewlyVerifiedBook(1, "/books/book.epub", 42))
+            assert.is_nil(synchronize.settings.data.session_only_paths[
+                "/books/book.epub\nold-content"
+            ])
+
+            synchronize:pushBookProgress(1, function() end)
+
+            assert.spy(synchronize.reading_progress_manager.pushRemoteProgress).was_not.called()
+            assert.is_not_nil(synchronize.settings.data.newly_verified_links["1"])
+        end)
+
+        it("never cleans an unmarked sideloaded file", function()
+            fake_files = { ["/downloads/sideloaded.epub"] = "local" }
+            local synchronize = make_synchronize({}, nil, {
+                getDownloadDirectory = function() return "/downloads" end,
+            })
+            synchronize.settings.getDownloadRemoveBooks = function() return true end
+            synchronize.removeBook = spy.new(function() end)
+            local util_module = require("util")
+            util_module.findFiles = function(_, callback)
+                callback("/downloads/sideloaded.epub")
+            end
+            synchronize.api.getBooks = function()
+                return function() return nil end
+            end
+
+            synchronize:pullBooks(function() end)
+
+            assert.spy(synchronize.removeBook).was_not.called()
+        end)
+
+        it("does not silently choose a duplicate download when the local lookup fails", function()
+            local synchronize = make_link_synchronize({})
+            synchronize.repository.getUnlinkedBooks = function() return false, {} end
+
+            assert.has_error(function()
+                synchronize:getBookDownloadPath({ id = 10, primary_file = { filename = "remote.epub" } })
+            end, "Could not read unlinked local books")
         end)
     end)
 end)
