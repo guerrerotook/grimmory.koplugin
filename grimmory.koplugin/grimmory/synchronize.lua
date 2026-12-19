@@ -1828,8 +1828,29 @@ function GrimmorySynchronize:pullBook(book, candidates, preferred_directory)
 
             logger:dbg("Downloading book", book.id, "to", download_path)
 
-            local ok, message = self:downloadBook(book.id, download_path)
+            local staged_path = nil
+            local destination_path = download_path
+            if preferred_directory ~= nil then
+                staged_path = download_path .. ".grimmory-batch.tmp"
+                if util.fileExists(staged_path) then
+                    local removed = util.removeFile(staged_path)
+                    if not removed and util.fileExists(staged_path) then
+                        error("Unable to remove interrupted batch download: " .. staged_path)
+                    end
+                end
+                destination_path = staged_path
+            end
+
+            local ok, message = self:downloadBook(book.id, destination_path)
             if ok then
+                if staged_path ~= nil then
+                    local renamed, rename_error = os.rename(staged_path, download_path)
+                    if not renamed then
+                        util.removeFile(staged_path)
+                        error("Unable to finalize batch download: " .. tostring(rename_error))
+                    end
+                end
+
                 logger:info("Book downloaded:", book.id, " - ", download_path)
                 book_exists = true
                 if not self:markManagedDownload(
@@ -1845,6 +1866,9 @@ function GrimmorySynchronize:pullBook(book, candidates, preferred_directory)
                     error("Unable to persist verified book identity; keeping the file")
                 end
             else
+                if staged_path ~= nil then
+                    util.removeFile(staged_path)
+                end
                 error(message)
             end
         else
@@ -1871,6 +1895,12 @@ function GrimmorySynchronize:pullBook(book, candidates, preferred_directory)
         end
 
         local verified_download = self:isVerifiedBookLink(download_path, book.id)
+        if preferred_directory ~= nil and verified_download
+            and not self:isBatchManagedDownload(download_path)
+            and not self:markManagedDownload(download_path, book.id, nil, nil, true)
+        then
+            error("Unable to persist batch download ownership; keeping the file")
+        end
         local mark_newly_verified = not established_link and is_downloaded
         if not verified_download and session_only then
             if not self:markSessionOnlyBook(local_book_id, download_path, util.partialMD5(download_path)) then
@@ -1919,9 +1949,12 @@ local function getShelfDirectoryName(shelf)
         :gsub("[%. ]+$", "")
 
     if name == "" or name == "." or name == ".." then
-        name = "shelf-" .. tostring(shelf.id)
+        name = "shelf"
     end
 
+    if shelf.directory_name == nil then
+        name = name .. " (" .. tostring(shelf.id) .. ")"
+    end
     return name
 end
 
@@ -2206,13 +2239,13 @@ function GrimmorySynchronize:pullBooks(callback)
                 -- Cleanup ownership is deliberately independent of a
                 -- Grimmory ID link: sideloaded files may be linked for
                 -- reading sessions but must never be treated as downloads.
-                if not self:isManagedDownload(path) then
-                    return
-                end
-
                 if self:isBatchManagedDownload(path) then
                     -- Batch folders are independent copies, not part of the
                     -- regular sync target's cleanup scope.
+                    return
+                end
+
+                if not self:isManagedDownload(path) then
                     return
                 end
 

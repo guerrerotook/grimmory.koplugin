@@ -1426,6 +1426,14 @@ describe("GrimmorySynchronize", function()
         it("registers new copies as managed downloads in the requested shelf folder", function()
             fake_files = {}
             fake_full_hashes = {}
+            stub(os, "rename").invokes(function(source, destination)
+                if fake_files[source] == nil then
+                    return nil, "missing source"
+                end
+                fake_files[destination] = fake_files[source]
+                fake_files[source] = nil
+                return true
+            end)
             local synchronize = make_synchronize({}, nil, {
                 data = {},
                 write = function() return true end,
@@ -1453,6 +1461,67 @@ describe("GrimmorySynchronize", function()
             assert.is_true(downloaded)
             assert.is_true(synchronize:isManagedDownload(path))
             assert.is_true(synchronize:isBatchManagedDownload(path))
+            assert.is_nil(fake_files[path .. ".grimmory-batch.tmp"])
+        end)
+
+        it("promotes a verified managed file reused for a selected shelf", function()
+            local path = "/downloads/Selected/book.epub"
+            fake_files = { [path] = "partial" }
+            fake_full_hashes = { [path] = "full" }
+            local synchronize = make_synchronize({}, nil, {
+                data = {
+                    managed_downloads = {
+                        [path] = {
+                            book_md5 = "partial",
+                            full_md5 = "full",
+                            grimmory_id = 42,
+                            batch_download = false,
+                        },
+                    },
+                },
+                getDownloadDirectory = function() return "/downloads" end,
+            })
+            synchronize.repository.findBooksByGrimmoryId = function()
+                return true, { { id = 1, book_path = path, book_md5 = "partial" } }
+            end
+            synchronize.repository.upsertBook = function()
+                return true, 1, 42
+            end
+            synchronize.downloadBook = spy.new(function() error("Unexpected download") end)
+            synchronize.associateWithShelves = function() end
+            synchronize.pullBookProgress = function() end
+
+            synchronize:pullBook({
+                id = 42,
+                primary_file = { filename = "book.epub" },
+            }, nil, "/downloads/Selected")
+
+            assert.is_true(synchronize:isBatchManagedDownload(path))
+            assert.spy(synchronize.downloadBook).was_not.called()
+        end)
+
+        it("cleans up failed batch staging files without exposing a partial book", function()
+            fake_files = {}
+            fake_full_hashes = {}
+            local synchronize = make_synchronize({}, nil, {
+                getDownloadDirectory = function() return "/downloads" end,
+            })
+            synchronize.repository.findBooksByGrimmoryId = function() return true, {} end
+            synchronize.downloadBook = function(_, _, destination)
+                fake_files[destination] = "partial"
+                return false, "network failed"
+            end
+
+            local ok = pcall(function()
+                synchronize:pullBook({
+                    id = 42,
+                    primary_file = { filename = "book.epub" },
+                }, nil, "/downloads/Selected")
+            end)
+
+            assert.is_false(ok)
+            assert.is_nil(fake_files["/downloads/Selected/book.epub"])
+            assert.is_nil(fake_files["/downloads/Selected/book.epub.grimmory-batch.tmp"])
         end)
 
         it("copies shared books to each safe shelf folder and continues after book errors", function()
@@ -1491,8 +1560,8 @@ describe("GrimmorySynchronize", function()
             end)
 
             assert.are.same({
-                "/downloads/Fiction_/shared.epub",
-                "/downloads/Fiction_/failed.epub",
+                "/downloads/Fiction_ (1)/shared.epub",
+                "/downloads/Fiction_ (1)/failed.epub",
                 "/downloads/Fiction_ (2)/shared.epub",
             }, destinations)
             assert.are.equal(3, summary.total)

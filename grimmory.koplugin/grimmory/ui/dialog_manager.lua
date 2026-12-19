@@ -18,6 +18,7 @@ local logger = GrimmoryLogger:new()
 ---@class DialogManager
 ---@field settings GrimmorySettings
 ---@field api GrimmoryAPI
+---@field executor GrimmoryExecutor
 ---@field updater GrimmorySelfUpdater
 ---@field reading_progress_manager ReadingProgressManager
 ---@field on_batch_download function
@@ -220,14 +221,26 @@ function DialogManager:showTargetShelvesSettings()
 end
 
 function DialogManager:showBatchDownloadShelves()
-    local ok, shelves = self.api:getShelves()
+    self.executor:background(function(run)
+        local request_ok, result = run(function()
+            local ok, shelves = self.api:getShelves()
+            return { ok = ok, shelves = shelves }
+        end)
 
-    if not ok or type(shelves) == "string" then
-        logger:err("Something went wrong loading shelves for batch download", shelves)
-        self:toast(T(_("Could not load shelves: %1"), shelves))
-        return
-    end
+        if not request_ok or type(result) ~= "table" or not result.ok
+            or type(result.shelves) ~= "table"
+        then
+            local shelves_error = type(result) == "table" and result.shelves or result
+            logger:err("Something went wrong loading shelves for batch download", shelves_error)
+            self:toast(T(_("Could not load shelves: %1"), shelves_error))
+            return
+        end
 
+        self:showBatchDownloadShelvesFor(result.shelves)
+    end, self.settings:getSyncEnableWifi())
+end
+
+function DialogManager:showBatchDownloadShelvesFor(shelves)
     local shelf_labels = {}
     local shelf_directories = {}
     local used_labels = {}
@@ -253,8 +266,9 @@ function DialogManager:showBatchDownloadShelves()
                 :gsub("%s+$", "")
                 :gsub("[%. ]+$", "")
             if directory_name == "" or directory_name == "." or directory_name == ".." then
-                directory_name = "shelf-" .. tostring(shelf.id)
+                directory_name = "shelf"
             end
+            directory_name = directory_name .. " (" .. tostring(shelf.id) .. ")"
 
             local unique_directory = directory_name
             local directory_suffix = 1

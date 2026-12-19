@@ -82,6 +82,7 @@ end
 function Grimmory:init()
     self.scheduler = GrimmoryScheduler:new()
     self.settings = GrimmorySettings:new()
+    self.executor = GrimmoryExecutor:new()
 
     self.repository = GrimmoryLocalRepository:new({
         settings = self.settings,
@@ -121,6 +122,7 @@ function Grimmory:init()
     self.dialog_manager = GrimmoryDialogManager:new({
         settings = self.settings,
         api = self.api,
+        executor = self.executor,
         updater = self.updater,
         reading_progress_manager = self.reading_progress_manager,
         on_batch_download = function(shelves)
@@ -150,8 +152,6 @@ function Grimmory:init()
         reading_annotations = self.reading_annotations,
         upload = self.upload,
     })
-
-    self.executor = GrimmoryExecutor:new()
 
     self:onGrimmorySettingsChanged()
 
