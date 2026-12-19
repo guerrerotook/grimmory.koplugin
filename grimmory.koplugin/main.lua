@@ -443,6 +443,13 @@ function Grimmory:refreshUI()
     self.ui:reloadDocument()
 end
 
+function Grimmory:invalidateBookMetadata(path)
+    UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", path))
+    if self.ui and self.ui.file_chooser then
+        self.ui.file_chooser.resetBookInfoCache(path)
+    end
+end
+
 function Grimmory:onGrimmoryBatchDownload(shelves)
     if not self:isReadyToSync() then
         return
@@ -488,6 +495,10 @@ function Grimmory:onGrimmoryBatchDownload(shelves)
                 function(progress)
                     if type(progress) ~= "table" then
                         return
+                    end
+
+                    if progress.metadata_updated then
+                        self:invalidateBookMetadata(progress.book_path)
                     end
 
                     if progress.state == "batch-start" then
@@ -658,6 +669,10 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     return
                 end
 
+                if progress.metadata_updated then
+                    self:invalidateBookMetadata(progress.book_path)
+                end
+
                 if progress.state == "book-push-metadata" then
                     local pushed_books = progress.pushed_books or 0
                     local total_books = progress.total_books or 0
@@ -787,11 +802,9 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
 
         if book_path ~= nil then
             logger:info("Invalidating cache for book:", book_path)
-
-            UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", book_path))
+            self:invalidateBookMetadata(book_path)
 
             if self.ui and self.ui.file_chooser then
-                self.ui.file_chooser.resetBookInfoCache(book_path)
                 self.ui.file_chooser:init()
             end
         end

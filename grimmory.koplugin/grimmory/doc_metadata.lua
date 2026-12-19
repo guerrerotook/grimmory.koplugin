@@ -91,6 +91,9 @@ function DocMetadata:getDocProps(path)
 
         if loaded then
             props = document:getProps()
+            if props and not document.loadDocument then
+                props.pages = document:getPageCount()
+            end
         end
         document:close()
     end
@@ -104,6 +107,52 @@ function DocMetadata:getDocProps(path)
 
     self.props_cache:insert(book_md5, {})
     return {}
+end
+
+--- Writes KOReader's custom metadata sidecar without touching reading data or book bytes.
+function DocMetadata:setBookProperties(path, properties)
+    if not DocSettings.findCustomMetadataFile or not DocSettings.flushCustomMetadata then
+        if not self.warned_about_custom_metadata then
+            logger:warn("This KOReader version does not support custom book metadata")
+            self.warned_about_custom_metadata = true
+        end
+        return true, false
+    end
+
+    local custom_file = DocSettings:findCustomMetadataFile(path)
+    local settings = DocSettings.openSettingsFile(custom_file)
+    local custom = settings:readSetting("custom_props", {})
+    local imported = settings:readSetting("grimmory_imported_props", {})
+    local changed = false
+
+    for key, value in pairs(properties) do
+        -- Only update fields that are empty or still have the last imported value.
+        if custom[key] ~= value and (custom[key] == nil or custom[key] == imported[key]) then
+            custom[key] = value
+            imported[key] = value
+            changed = true
+        end
+    end
+
+    if not changed then
+        return true, false
+    end
+
+    if not settings:readSetting("doc_props") then
+        local original = {}
+        for key, value in pairs(self:getDocProps(path)) do
+            if key ~= "display_title" then
+                original[key] = value
+            end
+        end
+        original.pages = self:getDocSettings(path):readSetting("doc_pages") or original.pages
+        settings:saveSetting("doc_props", original)
+    end
+
+    if not settings:flushCustomMetadata(path) then
+        return false, "Could not save KOReader book metadata: " .. path
+    end
+    return true, true
 end
 
 function DocMetadata:getIdentifiers(path)
