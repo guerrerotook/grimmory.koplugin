@@ -105,9 +105,11 @@ regular sync.
 
 The plugin copies Grimmory's title, authors, series and series number,
 language, description, and categories and tags (as keywords) into KOReader.
-This works for PDFs and other downloaded books. The next shelf sync or
-**Sync Open Book** also updates copies already linked to Grimmory, without
-redownloading them. Session-only links are skipped.
+This works for PDFs and other downloaded books, including **Download Multiple
+Shelves**. A full sync updates metadata for existing, unchanged batch copies
+even if their shelves aren't selected for regular downloads. **Sync Open
+Book** updates an individual linked copy. Neither action needs to redownload
+the book to update its metadata. Session-only links are skipped.
 
 Metadata is stored in KOReader's custom metadata sidecar. Missing fields from
 Grimmory do not erase local values, and edits made in KOReader take precedence.

@@ -1427,6 +1427,63 @@ describe("GrimmorySynchronize", function()
     end)
 
     describe("batch shelf downloads", function()
+        it("updates verified batch copies on full sync outside the regular target shelves", function()
+            local first = "/downloads/First/book.pdf"
+            local second = "/downloads/Second/book.pdf"
+            local changed = "/downloads/Changed/book.pdf"
+            local missing = "/downloads/Missing/book.pdf"
+            local session_only = "/downloads/Session-only/book.pdf"
+            fake_files = {
+                [first] = "partial",
+                [second] = "partial",
+                [changed] = "partial",
+                [missing] = "partial",
+                [session_only] = "partial",
+            }
+            fake_full_hashes = {}
+            local book = { id = 42, primary_file = { filename = "book.pdf" }, shelves = { 7, 8 } }
+            local properties = { title = "Catalog title", authors = "Catalog author" }
+            local synchronize = make_synchronize({}, {
+                getBookProperties = spy.new(function() return true, properties end),
+                getBooks = function()
+                    local pending = book
+                    return function()
+                        local current = pending
+                        pending = nil
+                        return current
+                    end
+                end,
+            }, {
+                getDownloadDirectory = function() return "/downloads" end,
+                getDownloadTargetShelves = function() return { { id = 9 } } end,
+                getDownloadRemoveBooks = function() return true end,
+            })
+            for path in pairs(fake_files) do
+                assert.is_true(synchronize:markManagedDownload(path, 42, nil, nil, true))
+            end
+            fake_full_hashes[changed] = "changed-bytes"
+            fake_files[missing] = nil
+            assert.is_true(synchronize:markSessionOnlyBook(1, session_only, "partial"))
+            synchronize.checkForHealthyServer = function() return true end
+            synchronize.pushAllPendingBookMetadata = function() end
+            synchronize.synchronizeShelves = function() end
+            synchronize.removeEmptyShelves = function() end
+            synchronize.pullBook = spy.new(function() error("Unexpected regular download") end)
+            synchronize.removeBook = spy.new(function() error("Unexpected batch cleanup") end)
+            local updated = {}
+
+            synchronize:synchronizeAll(function(event)
+                if event.state == "metadata-properties" then
+                    updated[event.book_path] = event.properties
+                end
+            end)
+
+            assert.same({ [first] = properties, [second] = properties }, updated)
+            assert.spy(synchronize.api.getBookProperties).was.called(1)
+            assert.spy(synchronize.pullBook).was_not.called()
+            assert.spy(synchronize.removeBook).was_not.called()
+        end)
+
         it("registers new PDFs as managed downloads and syncs metadata to the final shelf path", function()
             fake_files = {}
             fake_full_hashes = {}
@@ -1441,6 +1498,14 @@ describe("GrimmorySynchronize", function()
             local properties = { title = "Catalog title", authors = "Catalog author" }
             local synchronize = make_synchronize({}, {
                 getBookProperties = spy.new(function() return true, properties end),
+                getBooks = function()
+                    local pending = { id = 42, primary_file = { filename = "book.pdf" }, shelves = { 7 } }
+                    return function()
+                        local current = pending
+                        pending = nil
+                        return current
+                    end
+                end,
             }, {
                 data = {},
                 write = function() return true end,
@@ -1465,18 +1530,17 @@ describe("GrimmorySynchronize", function()
             }
             local metadata_messages = {}
 
-            local path, downloaded, session_only, metadata_updated = synchronize:pullBook({
-                id = 42,
-                primary_file = { filename = "book.pdf" },
-                shelves = { 7 },
-            }, { identifiers_by_path = {} }, "/downloads/Selected", function(message)
-                table.insert(metadata_messages, message)
+            local summary = synchronize:downloadShelves({ { id = 7, name = "Selected" } }, function(message)
+                if message.state == "metadata-properties" then
+                    assert.are.equal("downloaded-book", fake_files[message.book_path])
+                    table.insert(metadata_messages, message)
+                end
             end)
 
-            assert.are.equal("/downloads/Selected/book.pdf", path)
-            assert.is_true(downloaded)
-            assert.is_false(session_only)
-            assert.is_true(metadata_updated)
+            local path = "/downloads/Selected (7)/book.pdf"
+            assert.are.equal(1, summary.downloaded)
+            assert.are.equal(1, #metadata_messages)
+            assert.is_false(synchronize:isSessionOnlyLink(nil, path))
             assert.spy(synchronize.api.getBookProperties).was.called_with(synchronize.api, 42)
             assert.are.equal("metadata-properties", metadata_messages[1].state)
             assert.are.equal(path, metadata_messages[1].book_path)
