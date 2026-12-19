@@ -20,6 +20,7 @@ local logger = GrimmoryLogger:new()
 ---@field api GrimmoryAPI
 ---@field updater GrimmorySelfUpdater
 ---@field reading_progress_manager ReadingProgressManager
+---@field on_batch_download function
 local DialogManager = {}
 
 function DialogManager:new(o)
@@ -216,6 +217,137 @@ function DialogManager:showTargetShelvesSettings()
     })
 
     UIManager:show(dialog)
+end
+
+function DialogManager:showBatchDownloadShelves()
+    local ok, shelves = self.api:getShelves()
+
+    if not ok or type(shelves) == "string" then
+        logger:err("Something went wrong loading shelves for batch download", shelves)
+        self:toast(T(_("Could not load shelves: %1"), shelves))
+        return
+    end
+
+    local shelf_labels = {}
+    local shelf_directories = {}
+    local used_labels = {}
+    local used_directories = {}
+    local shelf_count = 0
+    for _, shelf in ipairs(shelves) do
+        if shelf.id ~= nil then
+            shelf_count = shelf_count + 1
+            local label = tostring(shelf.name or _("Unnamed Shelf"))
+            local unique_label = label
+            local suffix = 1
+            while used_labels[unique_label:lower()] do
+                suffix = suffix + 1
+                unique_label = label .. " (" .. suffix .. ")"
+            end
+            used_labels[unique_label:lower()] = true
+            shelf_labels[tostring(shelf.id)] = unique_label
+
+            local directory_name = tostring(shelf.name or "")
+                :gsub("[/\\:%*%?\"<>|%c]", "_")
+                :gsub("^%s+", "")
+                :gsub("%s+$", "")
+                :gsub("[%. ]+$", "")
+            if directory_name == "" or directory_name == "." or directory_name == ".." then
+                directory_name = "shelf-" .. tostring(shelf.id)
+            end
+
+            local unique_directory = directory_name
+            local directory_suffix = 1
+            while used_directories[unique_directory:lower()] do
+                directory_suffix = directory_suffix + 1
+                unique_directory = directory_name .. " (" .. tostring(shelf.id) .. ")"
+                if directory_suffix > 2 then
+                    unique_directory = unique_directory .. " " .. directory_suffix
+                end
+            end
+            used_directories[unique_directory:lower()] = true
+            shelf_directories[tostring(shelf.id)] = unique_directory
+        end
+    end
+
+    local selected = {}
+    local dialog
+    local show_selection
+
+    show_selection = function()
+        local selected_shelves = {}
+        for _, shelf in ipairs(shelves) do
+            if shelf.id ~= nil and selected[tostring(shelf.id)] then
+                table.insert(selected_shelves, {
+                    id = shelf.id,
+                    name = shelf_labels[tostring(shelf.id)],
+                    directory_name = shelf_directories[tostring(shelf.id)],
+                })
+            end
+        end
+
+        local buttons = {
+            {
+                {
+                    text = T(_("Download Selected Shelves (%1)"), #selected_shelves),
+                    callback = function()
+                        if #selected_shelves == 0 then
+                            self:toast(_("Select at least one shelf"))
+                            return
+                        end
+
+                        UIManager:close(dialog)
+                        if type(self.on_batch_download) ~= "function" then
+                            logger:err("Batch download action is not configured")
+                            self:toast(_("Unable to start batch download"))
+                            return
+                        end
+
+                        self.on_batch_download(selected_shelves)
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("Cancel"),
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+            },
+        }
+
+        for _, shelf in ipairs(shelves) do
+            if shelf.id ~= nil then
+                local shelf_id = tostring(shelf.id)
+                local shelf_label = shelf_labels[shelf_id]
+                local is_selected = selected[shelf_id] == true
+                table.insert(buttons, {
+                    {
+                        text = (is_selected and "[x] " or "[ ] ") .. shelf_label,
+                        callback = function()
+                            UIManager:close(dialog)
+                            selected[shelf_id] = not selected[shelf_id]
+                            show_selection()
+                        end,
+                    },
+                })
+            end
+        end
+
+        dialog = ButtonDialog:new({
+            title = _("Select Shelves to Download"),
+            buttons = buttons,
+        })
+
+        UIManager:show(dialog)
+    end
+
+    if shelf_count == 0 then
+        self:toast(_("No shelves are available to download"))
+        return
+    end
+
+    show_selection()
 end
 
 function DialogManager:showSyncFrequencySettings()

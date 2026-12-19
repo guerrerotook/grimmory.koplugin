@@ -43,6 +43,16 @@ local function canonical_path(path)
     return ffiutil.realpath(path) or path
 end
 
+---@param path string
+---@param directory string
+---@return boolean
+local function is_within_directory(path, directory)
+    path = canonical_path(path)
+    directory = canonical_path(directory):gsub("/+$", "")
+
+    return path == directory or path:sub(1, #directory + 1) == directory .. "/"
+end
+
 ---@param local_identifiers table
 ---@param remote_book Book
 ---@return boolean
@@ -407,7 +417,8 @@ function GrimmorySynchronize:markManagedDownload(
     book_path,
     grimmory_id,
     expected_partial_md5,
-    expected_full_md5
+    expected_full_md5,
+    is_batch_download
 )
     if not self.settings or not self.settings.data or not util.fileExists(book_path) then
         return false
@@ -426,10 +437,12 @@ function GrimmorySynchronize:markManagedDownload(
 
     local downloads = self.settings.data.managed_downloads or {}
     book_path = canonical_path(book_path)
+    local was_batch_download = downloads[book_path] and downloads[book_path].batch_download
     downloads[book_path] = {
         book_md5 = book_md5,
         grimmory_id = grimmory_id,
         full_md5 = full_md5,
+        batch_download = is_batch_download == true or was_batch_download == true,
     }
     self.settings.data.managed_downloads = downloads
 
@@ -484,6 +497,16 @@ function GrimmorySynchronize:isManagedDownload(book_path)
     end
 
     return true
+end
+
+---@param book_path string
+---@return boolean
+function GrimmorySynchronize:isBatchManagedDownload(book_path)
+    local data = self.settings and self.settings.data
+    local downloads = data and data.managed_downloads
+    local owned = downloads and downloads[canonical_path(book_path)]
+
+    return owned ~= nil and owned.batch_download == true
 end
 
 ---@param book_id integer
@@ -1375,8 +1398,10 @@ function GrimmorySynchronize:findLocalBookMatch(book, candidates)
 end
 
 ---@param book Book
+---@param candidates table | nil
+---@param preferred_directory string | nil
 ---@return string download_path
-function GrimmorySynchronize:getBookDownloadPath(book, candidates)
+function GrimmorySynchronize:getBookDownloadPath(book, candidates, preferred_directory)
     local wanted_extension = file_extension(book.primary_file and book.primary_file.filename)
 
     local existing_book_ok, existing_books = self.repository:findBooksByGrimmoryId(book.id)
@@ -1385,25 +1410,34 @@ function GrimmorySynchronize:getBookDownloadPath(book, candidates)
             if wanted_extension ~= nil
                 and file_extension(local_book.book_path) == wanted_extension
                 and is_current_local_book(local_book)
+                and (
+                    preferred_directory == nil
+                    or is_within_directory(local_book.book_path, preferred_directory)
+                )
             then
                 return local_book.book_path, true
             end
         end
     end
 
-    local local_match = self:findLocalBookMatch(book, candidates)
-    if local_match ~= nil then
-        return local_match, false
+    if preferred_directory == nil then
+        local local_match = self:findLocalBookMatch(book, candidates)
+        if local_match ~= nil then
+            return local_match, false
+        end
     end
 
-    local download_directory = self.settings:getDownloadDirectory()
+    local download_directory = preferred_directory or self.settings:getDownloadDirectory()
 
     if not download_directory or download_directory == "" then
         error("Download directory is invalid")
     end
 
+    local path_separator = download_directory:sub(-1) == "/" and "" or "/"
+
     if book.primary_file then
-        local download_path = download_directory .. "/" .. util.getSafeFilename(book.primary_file.filename)
+        local download_path = download_directory .. path_separator ..
+            util.getSafeFilename(book.primary_file.filename)
 
         -- If this path doesn't exist yet, we're good, bail early
         if not util.fileExists(download_path) then
@@ -1434,7 +1468,8 @@ function GrimmorySynchronize:getBookDownloadPath(book, candidates)
         extension_suffix = "bin"
     end
 
-    local download_path = download_directory .. "/downloaded-" .. tonumber(book.id) .. "." .. extension_suffix
+    local download_path = download_directory .. path_separator ..
+        "downloaded-" .. tonumber(book.id) .. "." .. extension_suffix
 
     -- If this path doesn't exist yet, we're good?
     if not util.fileExists(download_path) then
@@ -1765,13 +1800,16 @@ function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
 end
 
 ---@param book Book
+---@param candidates table | nil
+---@param preferred_directory string | nil
 ---@return string download_path
 ---@return boolean is_downloaded
-function GrimmorySynchronize:pullBook(book, candidates)
+function GrimmorySynchronize:pullBook(book, candidates, preferred_directory)
     local book_exists = false
     local is_downloaded = false
 
-    local download_path, established_link = self:getBookDownloadPath(book, candidates)
+    local download_path, established_link =
+        self:getBookDownloadPath(book, candidates, preferred_directory)
 
     -- TODO: Search through known books from collections for this book
     --       If found, set the `download path to that value.
@@ -1790,7 +1828,13 @@ function GrimmorySynchronize:pullBook(book, candidates)
             if ok then
                 logger:info("Book downloaded:", book.id, " - ", download_path)
                 book_exists = true
-                if not self:markManagedDownload(download_path, book.id) then
+                if not self:markManagedDownload(
+                    download_path,
+                    book.id,
+                    nil,
+                    nil,
+                    preferred_directory ~= nil
+                ) then
                     error("Unable to persist managed download ownership; keeping the file")
                 end
                 if not self:markNewlyVerifiedPath(download_path, nil, book.id) then
@@ -1859,6 +1903,189 @@ function GrimmorySynchronize:pullBook(book, candidates)
     end
 
     return download_path, is_downloaded, self:isSessionOnlyLink(nil, download_path)
+end
+
+---@param shelf GrimmoryTargetShelf
+---@return string
+local function getShelfDirectoryName(shelf)
+    local name = tostring(shelf.directory_name or shelf.name or "")
+        :gsub("[/\\:%*%?\"<>|%c]", "_")
+        :gsub("^%s+", "")
+        :gsub("%s+$", "")
+        :gsub("[%. ]+$", "")
+
+    if name == "" or name == "." or name == ".." then
+        name = "shelf-" .. tostring(shelf.id)
+    end
+
+    return name
+end
+
+---@param shelves GrimmoryTargetShelf[]
+---@param callback function
+---@return table summary
+function GrimmorySynchronize:downloadShelves(shelves, callback)
+    if type(shelves) ~= "table" or #shelves == 0 then
+        error("No shelves were selected for download")
+    end
+
+    local download_directory = self.settings:getDownloadDirectory()
+    if not download_directory or download_directory == "" then
+        error("Download directory is not set")
+    end
+
+    local directory_exists, directory_error_message = util.makePath(download_directory)
+    if not directory_exists then
+        error("Failed to create download directory: " .. tostring(directory_error_message))
+    end
+
+    local selected_shelves = {}
+    local shelf_by_id = {}
+    local used_directory_names = {}
+
+    for _, shelf in ipairs(shelves) do
+        if shelf.id == nil then
+            error("A selected shelf has no ID")
+        end
+
+        local shelf_id = tostring(shelf.id)
+        if shelf_by_id[shelf_id] == nil then
+            local directory_name = getShelfDirectoryName(shelf)
+            local unique_name = directory_name
+            local collision_index = 0
+
+            while used_directory_names[unique_name:lower()] do
+                collision_index = collision_index + 1
+                unique_name = directory_name .. " (" .. shelf_id .. ")"
+                if collision_index > 1 then
+                    unique_name = unique_name .. " " .. collision_index
+                end
+            end
+
+            local selected = {
+                id = shelf.id,
+                name = shelf.name,
+                directory = download_directory:gsub("/+$", "") .. "/" .. unique_name,
+                books = {},
+            }
+            table.insert(selected_shelves, selected)
+            shelf_by_id[shelf_id] = selected
+            used_directory_names[unique_name:lower()] = true
+        end
+    end
+
+    for book in self.api:getBooks() do
+        if book.primary_file and book.primary_file.filename and type(book.shelves) == "table" then
+            local matched_shelves = {}
+            for _, shelf_id in ipairs(book.shelves) do
+                local selected = shelf_by_id[tostring(shelf_id)]
+                local selected_id = selected and tostring(selected.id)
+                if selected ~= nil and not matched_shelves[selected_id] then
+                    table.insert(selected.books, book)
+                    matched_shelves[selected_id] = true
+                end
+            end
+        end
+    end
+
+    local total = 0
+    for _, shelf in ipairs(selected_shelves) do
+        total = total + #shelf.books
+    end
+
+    local summary = {
+        total = total,
+        downloaded = 0,
+        existing = 0,
+        failed = 0,
+        shelf_errors = 0,
+    }
+
+    callback({
+        state = "batch-start",
+        total = total,
+        shelves = #selected_shelves,
+    })
+
+    local completed = 0
+    local candidates = { identifiers_by_path = {} }
+
+    for _, shelf in ipairs(selected_shelves) do
+        local folder_ok, folder_error = util.makePath(shelf.directory)
+        if not folder_ok then
+            local folder_message = folder_error or "Unknown error creating shelf directory"
+            summary.shelf_errors = summary.shelf_errors + 1
+            logger:err("Failed to create shelf download directory:", shelf.directory, "-", folder_message)
+
+            if #shelf.books == 0 then
+                callback({
+                    state = "batch-shelf-error",
+                    shelf_id = shelf.id,
+                    shelf_name = shelf.name,
+                    message = folder_message,
+                })
+            end
+
+            for _, book in ipairs(shelf.books) do
+                completed = completed + 1
+                summary.failed = summary.failed + 1
+                callback({
+                    state = "batch-book-error",
+                    shelf_id = shelf.id,
+                    shelf_name = shelf.name,
+                    book_id = book.id,
+                    book_filename = book.primary_file.filename,
+                    message = folder_message,
+                    completed = completed,
+                    total = total,
+                })
+            end
+        else
+            for _, book in ipairs(shelf.books) do
+                local pull_ok, path_or_message, downloaded = pcall(
+                    self.pullBook,
+                    self,
+                    book,
+                    candidates,
+                    shelf.directory
+                )
+                completed = completed + 1
+
+                if pull_ok then
+                    if downloaded then
+                        summary.downloaded = summary.downloaded + 1
+                    else
+                        summary.existing = summary.existing + 1
+                    end
+
+                    callback({
+                        state = downloaded and "batch-book-downloaded" or "batch-book-existing",
+                        shelf_id = shelf.id,
+                        shelf_name = shelf.name,
+                        book_id = book.id,
+                        book_path = path_or_message,
+                        completed = completed,
+                        total = total,
+                    })
+                else
+                    summary.failed = summary.failed + 1
+                    logger:err("Book failed to download from shelf:", shelf.name, book.id, "-", path_or_message)
+                    callback({
+                        state = "batch-book-error",
+                        shelf_id = shelf.id,
+                        shelf_name = shelf.name,
+                        book_id = book.id,
+                        book_filename = book.primary_file.filename,
+                        message = path_or_message,
+                        completed = completed,
+                        total = total,
+                    })
+                end
+            end
+        end
+    end
+
+    return summary
 end
 
 ---@param book_path string
@@ -1975,6 +2202,12 @@ function GrimmorySynchronize:pullBooks(callback)
                 -- Grimmory ID link: sideloaded files may be linked for
                 -- reading sessions but must never be treated as downloads.
                 if not self:isManagedDownload(path) then
+                    return
+                end
+
+                if self:isBatchManagedDownload(path) then
+                    -- Batch folders are independent copies, not part of the
+                    -- regular sync target's cleanup scope.
                     return
                 end
 
