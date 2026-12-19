@@ -437,7 +437,9 @@ function GrimmorySynchronize:markManagedDownload(
 
     local downloads = self.settings.data.managed_downloads or {}
     book_path = canonical_path(book_path)
-    local was_batch_download = downloads[book_path] and downloads[book_path].batch_download
+    local was_batch_download = downloads[book_path]
+        and downloads[book_path].batch_download == true
+        and self:isVerifiedBookLink(book_path, grimmory_id)
     downloads[book_path] = {
         book_md5 = book_md5,
         grimmory_id = grimmory_id,
@@ -1412,7 +1414,9 @@ function GrimmorySynchronize:getBookDownloadPath(book, candidates, preferred_dir
                 and is_current_local_book(local_book)
                 and (
                     preferred_directory == nil
-                    or is_within_directory(local_book.book_path, preferred_directory)
+                        and not self:isBatchManagedDownload(local_book.book_path)
+                    or preferred_directory ~= nil
+                        and is_within_directory(local_book.book_path, preferred_directory)
                 )
             then
                 return local_book.book_path, true
@@ -2085,6 +2089,7 @@ function GrimmorySynchronize:downloadShelves(shelves, callback)
         end
     end
 
+    ReadCollection:write()
     return summary
 end
 

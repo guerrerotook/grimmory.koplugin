@@ -508,6 +508,7 @@ function Grimmory:onGrimmoryBatchDownload(shelves)
                 end
             )
 
+            self.settings:init()
             self.is_synchronizing = false
             self.menu:onGrimmorySyncComplete()
             close_callback()

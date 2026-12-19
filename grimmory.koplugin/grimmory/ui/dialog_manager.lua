@@ -233,10 +233,11 @@ function DialogManager:showBatchDownloadShelves()
     local used_labels = {}
     local used_directories = {}
     local shelf_count = 0
+    local unnamed_shelf_label = _("Unnamed Shelf")
     for _, shelf in ipairs(shelves) do
         if shelf.id ~= nil then
             shelf_count = shelf_count + 1
-            local label = tostring(shelf.name or _("Unnamed Shelf"))
+            local label = tostring(shelf.name or unnamed_shelf_label)
             local unique_label = label
             local suffix = 1
             while used_labels[unique_label:lower()] do
