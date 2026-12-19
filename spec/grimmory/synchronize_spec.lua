@@ -106,6 +106,7 @@ local function make_synchronize(sessions, api_overrides, settings_overrides)
     end
 
     local api = {
+        getBookProperties = spy.new(function() return true, {} end),
         recordSession = spy.new(function() return true, nil, 202 end),
         hasRecordedSession = spy.new(function() return true, false end),
     }
@@ -1241,6 +1242,7 @@ describe("GrimmorySynchronize", function()
             fake_files = { ["/opds/book.epub"] = "hash" }
             local synchronize = make_annotation_synchronize({})
             assert.is_true(synchronize:markSessionOnlyBook(1, "/opds/book.epub", "hash"))
+            synchronize.api.getBookProperties = spy.new(function() error("Unexpected book lookup") end)
             synchronize.settings.getSyncReadingProgress = function() return true end
             synchronize.reading_progress_manager = {
                 getRemoteProgressForBook = spy.new(function() error("Unexpected progress lookup") end),
@@ -1249,7 +1251,9 @@ describe("GrimmorySynchronize", function()
 
             synchronize:pullBookProgress("/opds/book.epub")
             synchronize:synchronizeBookAnnotations("/opds/book.epub", 10)
+            assert.is_false(synchronize:pullBookProperties("/opds/book.epub", 1, 10))
 
+            assert.spy(synchronize.api.getBookProperties).was_not.called()
             assert.spy(synchronize.reading_progress_manager.getRemoteProgressForBook).was_not.called()
             assert.spy(synchronize.api.getAnnotations).was_not.called()
             assert.spy(synchronize.reading_annotations.applyAnnotations).was_not.called()
@@ -1423,7 +1427,7 @@ describe("GrimmorySynchronize", function()
     end)
 
     describe("batch shelf downloads", function()
-        it("registers new copies as managed downloads in the requested shelf folder", function()
+        it("registers new PDFs as managed downloads and syncs metadata to the final shelf path", function()
             fake_files = {}
             fake_full_hashes = {}
             stub(os, "rename").invokes(function(source, destination)
@@ -1434,7 +1438,10 @@ describe("GrimmorySynchronize", function()
                 fake_files[source] = nil
                 return true
             end)
-            local synchronize = make_synchronize({}, nil, {
+            local properties = { title = "Catalog title", authors = "Catalog author" }
+            local synchronize = make_synchronize({}, {
+                getBookProperties = spy.new(function() return true, properties end),
+            }, {
                 data = {},
                 write = function() return true end,
                 getDownloadDirectory = function() return "/downloads" end,
@@ -1450,25 +1457,44 @@ describe("GrimmorySynchronize", function()
             end
             synchronize.associateWithShelves = function() end
             synchronize.pullBookProgress = function() end
+            synchronize.doc_metadata = {
+                setBookProperties = spy.new(function(_, path)
+                    assert.are.equal("downloaded-book", fake_files[path])
+                    return true, true
+                end),
+            }
+            local metadata_messages = {}
 
-            local path, downloaded = synchronize:pullBook({
+            local path, downloaded, session_only, metadata_updated = synchronize:pullBook({
                 id = 42,
-                primary_file = { filename = "book.epub" },
+                primary_file = { filename = "book.pdf" },
                 shelves = { 7 },
-            }, { identifiers_by_path = {} }, "/downloads/Selected")
+            }, { identifiers_by_path = {} }, "/downloads/Selected", function(message)
+                table.insert(metadata_messages, message)
+            end)
 
-            assert.are.equal("/downloads/Selected/book.epub", path)
+            assert.are.equal("/downloads/Selected/book.pdf", path)
             assert.is_true(downloaded)
+            assert.is_false(session_only)
+            assert.is_true(metadata_updated)
+            assert.spy(synchronize.api.getBookProperties).was.called_with(synchronize.api, 42)
+            assert.are.equal("metadata-properties", metadata_messages[1].state)
+            assert.are.equal(path, metadata_messages[1].book_path)
+            assert.same(properties, metadata_messages[1].properties)
+            assert.spy(synchronize.doc_metadata.setBookProperties).was_not.called()
             assert.is_true(synchronize:isManagedDownload(path))
             assert.is_true(synchronize:isBatchManagedDownload(path))
             assert.is_nil(fake_files[path .. ".grimmory-batch.tmp"])
         end)
 
-        it("promotes a verified managed file reused for a selected shelf", function()
-            local path = "/downloads/Selected/book.epub"
+        it("promotes a verified PDF reused for a selected shelf and updates its metadata without a download", function()
+            local path = "/downloads/Selected/book.pdf"
             fake_files = { [path] = "partial" }
             fake_full_hashes = { [path] = "full" }
-            local synchronize = make_synchronize({}, nil, {
+            local properties = { title = "Updated catalog title" }
+            local synchronize = make_synchronize({}, {
+                getBookProperties = function() return true, properties end,
+            }, {
                 data = {
                     managed_downloads = {
                         [path] = {
@@ -1490,14 +1516,26 @@ describe("GrimmorySynchronize", function()
             synchronize.downloadBook = spy.new(function() error("Unexpected download") end)
             synchronize.associateWithShelves = function() end
             synchronize.pullBookProgress = function() end
+            synchronize.doc_metadata = {
+                setBookProperties = spy.new(function() return true, true end),
+            }
+            local metadata_messages = {}
 
-            synchronize:pullBook({
+            local _, downloaded, _, metadata_updated = synchronize:pullBook({
                 id = 42,
-                primary_file = { filename = "book.epub" },
-            }, nil, "/downloads/Selected")
+                primary_file = { filename = "book.pdf" },
+            }, nil, "/downloads/Selected", function(message)
+                table.insert(metadata_messages, message)
+            end)
 
+            assert.is_false(downloaded)
+            assert.is_true(metadata_updated)
             assert.is_true(synchronize:isBatchManagedDownload(path))
             assert.spy(synchronize.downloadBook).was_not.called()
+            assert.are.equal("metadata-properties", metadata_messages[1].state)
+            assert.are.equal(path, metadata_messages[1].book_path)
+            assert.same(properties, metadata_messages[1].properties)
+            assert.spy(synchronize.doc_metadata.setBookProperties).was_not.called()
         end)
 
         it("cleans up failed batch staging files without exposing a partial book", function()

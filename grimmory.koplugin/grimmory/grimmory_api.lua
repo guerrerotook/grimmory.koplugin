@@ -742,6 +742,59 @@ function GrimmoryAPI:getBooks()
 
 end
 
+local function metadata_text(value)
+    return type(value) == "string" and value:match("%S") and value or nil
+end
+
+local function append_metadata_values(values, result, seen)
+    if type(values) ~= "table" then
+        return
+    end
+
+    for _, value in ipairs(values) do
+        local text = metadata_text(value)
+        if text and not seen[text] then
+            seen[text] = true
+            table.insert(result, text)
+        end
+    end
+end
+
+local function join_metadata_values(...)
+    local result, seen = {}, {}
+    for index = 1, select("#", ...) do
+        append_metadata_values(select(index, ...), result, seen)
+    end
+    return #result > 0 and table.concat(result, "\n") or nil
+end
+
+function GrimmoryAPI:getBookProperties(book_id)
+    local ok, code, body = self:request("GET", "/api/v1/books/" .. book_id .. "?withDescription=true")
+    if not ok then
+        return false, "Could not fetch Grimmory book details (status: " .. tostring(code) .. ")"
+    end
+    if type(body) ~= "table" or from_json_number(body.id) ~= book_id then
+        return false, "Invalid Grimmory book details response"
+    end
+
+    local metadata = body.metadata
+    if metadata == nil then
+        return true, {}
+    elseif type(metadata) ~= "table" then
+        return false, "Invalid Grimmory book metadata"
+    end
+
+    return true, {
+        title = metadata_text(metadata.title),
+        authors = join_metadata_values(metadata.authors),
+        series = metadata_text(metadata.seriesName),
+        series_index = from_json_number(metadata.seriesNumber),
+        language = metadata_text(metadata.language),
+        keywords = join_metadata_values(metadata.categories, metadata.tags),
+        description = metadata_text(metadata.description),
+    }
+end
+
 function GrimmoryAPI:downloadBook(book_id, destination_path)
     local path = "/api/v1/books/" .. tonumber(book_id) .. "/download"
 

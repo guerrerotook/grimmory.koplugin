@@ -112,6 +112,48 @@ local function make_sessions(count, matching_index)    local sessions = {}
 end
 
 describe("GrimmoryAPI", function()
+    describe("getBookProperties", function()
+        it("maps Grimmory details to KOReader properties and ignores empty values", function()
+            local api = make_api({})
+            api.request = function(_, method, path)
+                assert.are.equal("GET", method)
+                assert.are.equal("/api/v1/books/42?withDescription=true", path)
+                return true, 200, {
+                    id = 42,
+                    metadata = {
+                        title = "The Book",
+                        authors = { "First Author", "", "Second Author" },
+                        seriesName = "The Series",
+                        seriesNumber = 2.5,
+                        language = " ",
+                        description = "<p>About the book</p>",
+                        categories = { "History" },
+                        tags = { "History", "Maps" },
+                    },
+                }
+            end
+
+            local ok, props = api:getBookProperties(42)
+
+            assert.is_true(ok)
+            assert.same({
+                title = "The Book",
+                authors = "First Author\nSecond Author",
+                series = "The Series",
+                series_index = 2.5,
+                description = "<p>About the book</p>",
+                keywords = "History\nMaps",
+            }, props)
+        end)
+
+        it("rejects details for the wrong book", function()
+            local api = make_api({})
+            api.request = function() return true, 200, { id = 99, metadata = { title = "Other book" } } end
+
+            assert.is_false((api:getBookProperties(42)))
+        end)
+    end)
+
     describe("hasRecordedSession", function()
         it("finds a session on the first page", function()
             local api = make_api({

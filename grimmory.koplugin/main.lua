@@ -90,6 +90,7 @@ function Grimmory:init()
 
     self.doc_metadata = GrimmoryDocMetadata:new({
         ui = self.ui,
+        settings = self.settings,
     })
 
     self.reading_recorder = GrimmoryReadingRecorder:new({
@@ -443,6 +444,13 @@ function Grimmory:refreshUI()
     self.ui:reloadDocument()
 end
 
+function Grimmory:invalidateBookMetadata(path)
+    UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", path))
+    if self.ui and self.ui.file_chooser then
+        self.ui.file_chooser.resetBookInfoCache(path)
+    end
+end
+
 function Grimmory:onGrimmoryBatchDownload(shelves)
     if not self:isReadyToSync() then
         return
@@ -488,6 +496,36 @@ function Grimmory:onGrimmoryBatchDownload(shelves)
                 function(progress)
                     if type(progress) ~= "table" then
                         return
+                    end
+
+                    if progress.state == "metadata-error" then
+                        logger:warn(
+                            "Could not synchronize Grimmory book metadata:",
+                            progress.book_path,
+                            progress.message
+                        )
+                    end
+
+                    if progress.state == "metadata-properties"
+                        and type(progress.properties) == "table"
+                        and progress.book_path
+                    then
+                        UIManager:nextTick(function()
+                            local ok, saved_or_error = pcall(
+                                self.doc_metadata.setBookProperties,
+                                self.doc_metadata,
+                                progress.book_path,
+                                progress.properties
+                            )
+                            if not ok or not saved_or_error then
+                                logger:warn(
+                                    "Could not update Grimmory book metadata:",
+                                    not ok and saved_or_error or "sidecar write failed"
+                                )
+                            else
+                                self:invalidateBookMetadata(progress.book_path)
+                            end
+                        end)
                     end
 
                     if progress.state == "batch-start" then
@@ -658,6 +696,36 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     return
                 end
 
+                if progress.state == "metadata-error" then
+                    logger:warn(
+                        "Could not synchronize Grimmory book metadata:",
+                        progress.book_path,
+                        progress.message
+                    )
+                end
+
+                if progress.state == "metadata-properties"
+                    and type(progress.properties) == "table"
+                    and progress.book_path
+                then
+                    UIManager:nextTick(function()
+                        local ok, saved_or_error = pcall(
+                            self.doc_metadata.setBookProperties,
+                            self.doc_metadata,
+                            progress.book_path,
+                            progress.properties
+                        )
+                        if not ok or not saved_or_error then
+                            logger:warn(
+                                "Could not update Grimmory book metadata:",
+                                not ok and saved_or_error or "sidecar write failed"
+                            )
+                        else
+                            self:invalidateBookMetadata(progress.book_path)
+                        end
+                    end)
+                end
+
                 if progress.state == "book-push-metadata" then
                     local pushed_books = progress.pushed_books or 0
                     local total_books = progress.total_books or 0
@@ -787,11 +855,9 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
 
         if book_path ~= nil then
             logger:info("Invalidating cache for book:", book_path)
-
-            UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", book_path))
+            self:invalidateBookMetadata(book_path)
 
             if self.ui and self.ui.file_chooser then
-                self.ui.file_chooser.resetBookInfoCache(book_path)
                 self.ui.file_chooser:init()
             end
         end

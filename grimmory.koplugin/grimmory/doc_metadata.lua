@@ -91,6 +91,9 @@ function DocMetadata:getDocProps(path)
 
         if loaded then
             props = document:getProps()
+            if props and not document.loadDocument then
+                props.pages = document:getPageCount()
+            end
         end
         document:close()
     end
@@ -104,6 +107,73 @@ function DocMetadata:getDocProps(path)
 
     self.props_cache:insert(book_md5, {})
     return {}
+end
+
+--- Writes KOReader's custom metadata sidecar without touching reading data or book bytes.
+function DocMetadata:setBookProperties(path, properties)
+    if not DocSettings.findCustomMetadataFile or not DocSettings.flushCustomMetadata then
+        if not self.warned_about_custom_metadata then
+            logger:warn("This KOReader version does not support custom book metadata")
+            self.warned_about_custom_metadata = true
+        end
+        return true, false
+    end
+
+    local custom_file = DocSettings:findCustomMetadataFile(path)
+    local settings = DocSettings.openSettingsFile(custom_file)
+    local custom = settings:readSetting("custom_props", {})
+    local imported = settings:readSetting("grimmory_imported_props", {})
+    local persistent = {}
+    if self.settings and self.settings.data then
+        local persistent_by_path = self.settings.data.grimmory_imported_props or {}
+        self.settings.data.grimmory_imported_props = persistent_by_path
+        persistent = persistent_by_path[path] or {}
+        persistent_by_path[path] = persistent
+    end
+    local changed = false
+
+    for key, value in pairs(properties) do
+        -- Only update fields that are empty or still have the last imported value.
+        local last_imported = persistent[key]
+        if last_imported == nil then
+            last_imported = imported[key]
+        end
+        -- Do not restore a field explicitly reset in KOReader.
+        if not (custom[key] == nil and persistent[key] ~= nil)
+            and custom[key] ~= value and (custom[key] == nil or custom[key] == last_imported) then
+            custom[key] = value
+            imported[key] = value
+            persistent[key] = value
+            changed = true
+        end
+    end
+
+    if not changed then
+        return true, false
+    end
+
+    settings:saveSetting("grimmory_imported_props", imported)
+    settings:saveSetting("custom_props", custom)
+
+    if self.settings and type(self.settings.write) == "function" then
+        pcall(self.settings.write, self.settings)
+    end
+
+    if not settings:readSetting("doc_props") then
+        local original = {}
+        for key, value in pairs(self:getDocProps(path)) do
+            if key ~= "display_title" then
+                original[key] = value
+            end
+        end
+        original.pages = self:getDocSettings(path):readSetting("doc_pages") or original.pages
+        settings:saveSetting("doc_props", original)
+    end
+
+    if not settings:flushCustomMetadata(path) then
+        return false, "Could not save KOReader book metadata: " .. path
+    end
+    return true, true
 end
 
 function DocMetadata:getIdentifiers(path)

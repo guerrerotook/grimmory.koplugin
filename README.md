@@ -101,6 +101,19 @@ and report individual failures without stopping the rest of the batch. This
 manual action does not change the shelves or single-folder behavior used by
 regular sync.
 
+## Book Metadata
+
+The plugin copies Grimmory's title, authors, series and series number,
+language, description, and categories and tags (as keywords) into KOReader.
+This works for PDFs and other downloaded books. The next shelf sync or
+**Sync Open Book** also updates copies already linked to Grimmory, without
+redownloading them. Session-only links are skipped.
+
+Metadata is stored in KOReader's custom metadata sidecar. Missing fields from
+Grimmory do not erase local values, and edits made in KOReader take precedence.
+The book file itself is unchanged, so these details do not appear in
+PocketBook's built-in library or in other reading apps.
+
 ## Uploading Books
 
 KOReader can save a Wikipedia article as an EPUB, and those files always
