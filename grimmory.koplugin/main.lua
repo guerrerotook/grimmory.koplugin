@@ -82,6 +82,7 @@ end
 function Grimmory:init()
     self.scheduler = GrimmoryScheduler:new()
     self.settings = GrimmorySettings:new()
+    self.executor = GrimmoryExecutor:new()
 
     self.repository = GrimmoryLocalRepository:new({
         settings = self.settings,
@@ -121,8 +122,12 @@ function Grimmory:init()
     self.dialog_manager = GrimmoryDialogManager:new({
         settings = self.settings,
         api = self.api,
+        executor = self.executor,
         updater = self.updater,
         reading_progress_manager = self.reading_progress_manager,
+        on_batch_download = function(shelves)
+            self:onGrimmoryBatchDownload(shelves)
+        end,
     })
 
     self.menu = GrimmoryMenu:new({
@@ -147,8 +152,6 @@ function Grimmory:init()
         reading_annotations = self.reading_annotations,
         upload = self.upload,
     })
-
-    self.executor = GrimmoryExecutor:new()
 
     self:onGrimmorySettingsChanged()
 
@@ -438,6 +441,134 @@ function Grimmory:refreshUI()
 
     -- Reload document so any changes apply
     self.ui:reloadDocument()
+end
+
+function Grimmory:onGrimmoryBatchDownload(shelves)
+    if not self:isReadyToSync() then
+        return
+    end
+
+    UIManager:broadcastEvent(Event:new("FlushSettings"))
+
+    self.executor:background(
+        function(run, terminate)
+            if not self:isReadyToSync() then
+                return
+            end
+
+            if not self:isWifiConnected() then
+                logger:err("Cannot download shelves without connectivity")
+                self.dialog_manager:toast(
+                    _("Failed to download Grimmory shelves: No Connectivity")
+                )
+                return
+            end
+
+            local terminated_early = false
+            local queue_terminate = function()
+                terminated_early = true
+                terminate()
+            end
+
+            self.is_synchronizing = true
+            self.menu:onGrimmorySyncStart(queue_terminate)
+
+            local update_callback, close_callback = self.dialog_manager:showProgressDialog(
+                _("Downloading Grimmory Shelves"),
+                queue_terminate,
+                _("Continue downloading?")
+            )
+
+            local total_progress = 1
+            local book_errors = {}
+            local ok, summary = run(
+                function(progress_callback)
+                    return self.synchronizer:downloadShelves(shelves, progress_callback)
+                end,
+                function(progress)
+                    if type(progress) ~= "table" then
+                        return
+                    end
+
+                    if progress.state == "batch-start" then
+                        total_progress = math.max(progress.total or 0, 1)
+                        update_callback(0, total_progress)
+                    elseif progress.completed ~= nil then
+                        update_callback(progress.completed, total_progress)
+                    end
+
+                    if progress.state == "batch-book-error" then
+                        table.insert(book_errors, T(
+                            _("%1 / %2: %3"),
+                            progress.shelf_name or _("Unknown Shelf"),
+                            progress.book_filename or tostring(progress.book_id),
+                            progress.message or _("Unknown error")
+                        ))
+                    end
+                end
+            )
+
+            self.settings:init()
+            self.is_synchronizing = false
+            self.menu:onGrimmorySyncComplete()
+            close_callback()
+
+            if not ok then
+                if terminated_early then
+                    logger:info("Shelf batch download was interrupted by user")
+                    self.dialog_manager:toast(_("Shelf batch download was interrupted"))
+                else
+                    logger:err("Failed shelf batch download", summary)
+                    if self.api:requiresSignIn() then
+                        self.dialog_manager:toast(
+                            _("Failed to download Grimmory shelves: Sign in again from Connection Settings")
+                        )
+                    else
+                        self.dialog_manager:toast(_("Failed to download Grimmory shelves"))
+                    end
+                end
+                return
+            end
+
+            if type(summary) ~= "table" then
+                logger:err("Shelf batch download returned an invalid summary")
+                self.dialog_manager:toast(_("Failed to download Grimmory shelves"))
+                return
+            end
+
+            UIManager:broadcastEvent(Event:new("RefreshContent"))
+            ReadCollection.last_read_time = 0
+            ReadCollection:_read()
+
+            local message = T(
+                _("Batch download complete: %1 downloaded, %2 already present, %3 failed"),
+                summary.downloaded,
+                summary.existing,
+                summary.failed
+            )
+            if summary.shelf_errors > 0 then
+                message = message .. "\n" ..
+                    T(_("%1 shelf folder(s) could not be created"), summary.shelf_errors)
+            end
+
+            if #book_errors > 0 then
+                message = message .. "\n\n" .. _("Failed books:")
+                local displayed_error_count = math.min(#book_errors, 10)
+                for index = 1, displayed_error_count do
+                    message = message .. "\n" .. book_errors[index]
+                end
+
+                if #book_errors > displayed_error_count then
+                    message = message .. "\n" ..
+                        T(_("%1 additional error(s); see the log for details"),
+                            #book_errors - displayed_error_count)
+                end
+            end
+
+            self.dialog_manager:toast(message, #book_errors > 0 and 0 or nil)
+        end,
+        self.settings:getSyncEnableWifi()
+    )
 end
 
 function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)

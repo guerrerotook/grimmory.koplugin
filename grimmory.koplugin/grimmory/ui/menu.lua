@@ -220,6 +220,15 @@ function GrimmoryMenu:getDownloadOptionsMenu()
             end,
         },
         {
+            text = _("Download Multiple Shelves"),
+            enabled_func = function()
+                return self.settings:getBaseUri() ~= ""
+            end,
+            callback = function()
+                self.dialog_manager:showBatchDownloadShelves()
+            end,
+        },
+        {
             text_func = function()
                 local targetDescription = "All"
 
