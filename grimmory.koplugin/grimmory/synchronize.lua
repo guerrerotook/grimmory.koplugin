@@ -1855,6 +1855,15 @@ function GrimmorySynchronize:pullBookProperties(path, book_id, grimmory_id, call
     return true
 end
 
+function GrimmorySynchronize:pullBatchBookProperties(callback)
+    for path, download in pairs(self.settings.data.managed_downloads or {}) do
+        local id = tonumber(download.grimmory_id)
+        if download.batch_download == true and id ~= nil and self:isVerifiedBookLink(path, id) then
+            self:pullBookProperties(path, nil, id, callback)
+        end
+    end
+end
+
 ---@param book Book
 ---@param candidates table | nil
 ---@param preferred_directory string | nil
@@ -2146,7 +2155,8 @@ function GrimmorySynchronize:downloadShelves(shelves, callback)
                     self,
                     book,
                     candidates,
-                    shelf.directory
+                    shelf.directory,
+                    callback
                 )
                 completed = completed + 1
 
@@ -2377,6 +2387,7 @@ function GrimmorySynchronize:synchronizeAll(callback)
     -- reading progress may change the books we sync down
     logger:info("Pulling books")
     self:pullBooks(callback)
+    self:pullBatchBookProperties(callback)
 
     -- Clean up empty shelves
     self:removeEmptyShelves(callback)
