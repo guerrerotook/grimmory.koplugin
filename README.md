@@ -94,6 +94,8 @@ Use **Tools** -> **Grimmory** -> **Download Configuration** ->
 **Download Multiple Shelves** to select shelves for a one-time batch. Each
 shelf is saved in its own folder under the configured download directory. A
 book on multiple selected shelves is copied into each corresponding folder.
+Shelf folder names include the shelf ID so they remain stable when shelf names
+collide or the shelf list changes.
 Downloads run sequentially, are tracked by the plugin like regular downloads,
 and report individual failures without stopping the rest of the batch. This
 manual action does not change the shelves or single-folder behavior used by
