@@ -124,9 +124,8 @@ function DocMetadata:setBookProperties(path, properties)
     local custom = settings:readSetting("custom_props", {})
     local imported = settings:readSetting("grimmory_imported_props", {})
     local persistent = {}
-    local persistent_by_path = nil
     if self.settings and self.settings.data then
-        persistent_by_path = self.settings.data.grimmory_imported_props or {}
+        local persistent_by_path = self.settings.data.grimmory_imported_props or {}
         self.settings.data.grimmory_imported_props = persistent_by_path
         persistent = persistent_by_path[path] or {}
         persistent_by_path[path] = persistent
@@ -139,10 +138,9 @@ function DocMetadata:setBookProperties(path, properties)
         if last_imported == nil then
             last_imported = imported[key]
         end
-        if custom[key] == nil and persistent[key] ~= nil then
-            -- The field was explicitly reset in KOReader. Keep the reset and
-            -- do not restore the catalog value on a later sync.
-        elseif custom[key] ~= value and (custom[key] == nil or custom[key] == last_imported) then
+        -- Do not restore a field explicitly reset in KOReader.
+        if not (custom[key] == nil and persistent[key] ~= nil)
+            and custom[key] ~= value and (custom[key] == nil or custom[key] == last_imported) then
             custom[key] = value
             imported[key] = value
             persistent[key] = value
