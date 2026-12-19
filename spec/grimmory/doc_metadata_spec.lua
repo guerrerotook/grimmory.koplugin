@@ -70,6 +70,35 @@ describe("GrimmoryDocMetadata", function()
     end)
 
     describe("setBookProperties", function()
+        it("preserves a metadata reset after the custom sidecar is deleted", function()
+            local path = "/books/reset.pdf"
+            local data = {
+                grimmory_imported_props = nil,
+            }
+            local sidecar = {
+                readSetting = function(_, key, default)
+                    if data[key] == nil then data[key] = default end
+                    return data[key]
+                end,
+                saveSetting = function(_, key, value) data[key] = value end,
+                flushCustomMetadata = function() return true end,
+            }
+            DocSettings.findCustomMetadataFile = function() return nil end
+            DocSettings.openSettingsFile = function() return sidecar end
+            DocSettings.flushCustomMetadata = sidecar.flushCustomMetadata
+            local settings = {
+                data = { grimmory_imported_props = { [path] = { title = "Catalog title" } } },
+                write = function() return true end,
+            }
+            local metadata = GrimmoryDocMetadata:new({ settings = settings })
+
+            local ok, changed = metadata:setBookProperties(path, { title = "New catalog title" })
+
+            assert.is_true(ok)
+            assert.is_false(changed)
+            assert.same({}, data.custom_props)
+        end)
+
         it("refreshes imported PDF metadata without overwriting a local edit or original props", function()
             local path = "/books/book.pdf"
             local original = { title = "Embedded title", pages = 20 }

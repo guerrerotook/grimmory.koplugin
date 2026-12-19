@@ -1463,20 +1463,25 @@ describe("GrimmorySynchronize", function()
                     return true, true
                 end),
             }
+            local metadata_messages = {}
 
             local path, downloaded, session_only, metadata_updated = synchronize:pullBook({
                 id = 42,
                 primary_file = { filename = "book.pdf" },
                 shelves = { 7 },
-            }, { identifiers_by_path = {} }, "/downloads/Selected")
+            }, { identifiers_by_path = {} }, "/downloads/Selected", function(message)
+                table.insert(metadata_messages, message)
+            end)
 
             assert.are.equal("/downloads/Selected/book.pdf", path)
             assert.is_true(downloaded)
             assert.is_false(session_only)
             assert.is_true(metadata_updated)
             assert.spy(synchronize.api.getBookProperties).was.called_with(synchronize.api, 42)
-            assert.spy(synchronize.doc_metadata.setBookProperties)
-                .was.called_with(synchronize.doc_metadata, path, properties)
+            assert.are.equal("metadata-properties", metadata_messages[1].state)
+            assert.are.equal(path, metadata_messages[1].book_path)
+            assert.same(properties, metadata_messages[1].properties)
+            assert.spy(synchronize.doc_metadata.setBookProperties).was_not.called()
             assert.is_true(synchronize:isManagedDownload(path))
             assert.is_true(synchronize:isBatchManagedDownload(path))
             assert.is_nil(fake_files[path .. ".grimmory-batch.tmp"])
@@ -1514,18 +1519,23 @@ describe("GrimmorySynchronize", function()
             synchronize.doc_metadata = {
                 setBookProperties = spy.new(function() return true, true end),
             }
+            local metadata_messages = {}
 
             local _, downloaded, _, metadata_updated = synchronize:pullBook({
                 id = 42,
                 primary_file = { filename = "book.pdf" },
-            }, nil, "/downloads/Selected")
+            }, nil, "/downloads/Selected", function(message)
+                table.insert(metadata_messages, message)
+            end)
 
             assert.is_false(downloaded)
             assert.is_true(metadata_updated)
             assert.is_true(synchronize:isBatchManagedDownload(path))
             assert.spy(synchronize.downloadBook).was_not.called()
-            assert.spy(synchronize.doc_metadata.setBookProperties)
-                .was.called_with(synchronize.doc_metadata, path, properties)
+            assert.are.equal("metadata-properties", metadata_messages[1].state)
+            assert.are.equal(path, metadata_messages[1].book_path)
+            assert.same(properties, metadata_messages[1].properties)
+            assert.spy(synchronize.doc_metadata.setBookProperties).was_not.called()
         end)
 
         it("cleans up failed batch staging files without exposing a partial book", function()

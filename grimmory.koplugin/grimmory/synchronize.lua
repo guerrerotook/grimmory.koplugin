@@ -106,6 +106,7 @@ function GrimmorySynchronize:new(o)
     o = o or {}
     setmetatable(o, self)
     self.__index = self
+    o.book_properties_cache = o.book_properties_cache or {}
     return o
 end
 
@@ -1803,24 +1804,55 @@ function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
     return true, book_id
 end
 
-function GrimmorySynchronize:pullBookProperties(path, book_id, grimmory_id)
+function GrimmorySynchronize:pullBookProperties(path, book_id, grimmory_id, callback)
     if grimmory_id == nil or self:isSessionOnlyLink(book_id, path) then
         return false
     end
 
-    local ok, properties = self.api:getBookProperties(grimmory_id)
-    if not ok then
-        error(properties, 0)
+    local cache_key = tostring(grimmory_id)
+    local cached = self.book_properties_cache and self.book_properties_cache[cache_key]
+    if cached == nil then
+        local ok, fetch_ok, properties = pcall(self.api.getBookProperties, self.api, grimmory_id)
+        if not ok then
+            cached = { ok = false, message = tostring(fetch_ok) }
+        elseif fetch_ok == false then
+            cached = { ok = false, message = tostring(properties or "Could not fetch Grimmory book metadata") }
+        elseif type(fetch_ok) == "table" then
+            cached = { ok = true, properties = fetch_ok }
+        elseif not properties or type(properties) ~= "table" then
+            cached = { ok = false, message = "Could not fetch Grimmory book metadata" }
+        else
+            cached = { ok = true, properties = properties }
+        end
+        if self.book_properties_cache then
+            self.book_properties_cache[cache_key] = cached
+        end
     end
-    if next(properties) == nil then
+
+    if not cached.ok then
+        if type(callback) == "function" then
+            callback({
+                state = "metadata-error",
+                book_path = path,
+                message = cached.message,
+            })
+        else
+            logger:warn("Could not fetch Grimmory book metadata:", cached.message)
+        end
+        return false
+    end
+    if next(cached.properties) == nil then
         return false
     end
 
-    local saved, changed = self.doc_metadata:setBookProperties(path, properties)
-    if not saved then
-        error(changed, 0)
+    if type(callback) == "function" then
+        callback({
+            state = "metadata-properties",
+            book_path = path,
+            properties = cached.properties,
+        })
     end
-    return changed
+    return true
 end
 
 ---@param book Book
@@ -1830,7 +1862,7 @@ end
 ---@return boolean is_downloaded
 ---@return boolean session_only
 ---@return boolean metadata_updated
-function GrimmorySynchronize:pullBook(book, candidates, preferred_directory)
+function GrimmorySynchronize:pullBook(book, candidates, preferred_directory, callback)
     local book_exists = false
     local is_downloaded = false
     local metadata_updated = false
@@ -1957,7 +1989,12 @@ function GrimmorySynchronize:pullBook(book, candidates, preferred_directory)
         -- server can prove this file's hash belongs to this book.
         self:associateWithShelves(download_path, book.shelves or {})
         self:pullBookProgress(download_path, book.id, local_book_id, not is_downloaded)
-        metadata_updated = self:pullBookProperties(download_path, local_book_id, book.id)
+        metadata_updated = self:pullBookProperties(
+            download_path,
+            local_book_id,
+            book.id,
+            callback
+        )
     end
 
     return download_path, is_downloaded, self:isSessionOnlyLink(nil, download_path), metadata_updated
@@ -1986,6 +2023,7 @@ end
 ---@param callback function
 ---@return table summary
 function GrimmorySynchronize:downloadShelves(shelves, callback)
+    self.book_properties_cache = {}
     if type(shelves) ~= "table" or #shelves == 0 then
         error("No shelves were selected for download")
     end
@@ -2206,7 +2244,7 @@ function GrimmorySynchronize:pullBooks(callback)
             seen_grimmory_ids[tostring(book.id)] = true
 
             local pull_ok, pull_path_or_message, is_downloaded, session_only, metadata_updated =
-                pcall(self.pullBook, self, book, local_candidates)
+                pcall(self.pullBook, self, book, local_candidates, nil, callback)
             if pull_ok then
                 seen_books[pull_path_or_message] = true
 
@@ -2314,6 +2352,7 @@ function GrimmorySynchronize:checkForHealthyServer()
 end
 
 function GrimmorySynchronize:synchronizeAll(callback)
+    self.book_properties_cache = {}
     if not self:checkForHealthyServer() then
         return error("Cannot connect to valid server")
     end
@@ -2346,6 +2385,7 @@ function GrimmorySynchronize:synchronizeAll(callback)
 end
 
 function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
+    self.book_properties_cache = {}
     if not self:checkForHealthyServer() then
         error("Cannot connect to valid server")
     end
@@ -2406,7 +2446,7 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
 
     -- Then, try to get progress
     self:pullBookProgress(book_path, grimmory_id, book_id, false)
-    self:pullBookProperties(book_path, book_id, grimmory_id)
+    self:pullBookProperties(book_path, book_id, grimmory_id, callback)
 
     logger:info("Done synchronizing book:", book_path)
 end

@@ -123,19 +123,42 @@ function DocMetadata:setBookProperties(path, properties)
     local settings = DocSettings.openSettingsFile(custom_file)
     local custom = settings:readSetting("custom_props", {})
     local imported = settings:readSetting("grimmory_imported_props", {})
+    local persistent = {}
+    local persistent_by_path = nil
+    if self.settings and self.settings.data then
+        persistent_by_path = self.settings.data.grimmory_imported_props or {}
+        self.settings.data.grimmory_imported_props = persistent_by_path
+        persistent = persistent_by_path[path] or {}
+        persistent_by_path[path] = persistent
+    end
     local changed = false
 
     for key, value in pairs(properties) do
         -- Only update fields that are empty or still have the last imported value.
-        if custom[key] ~= value and (custom[key] == nil or custom[key] == imported[key]) then
+        local last_imported = persistent[key]
+        if last_imported == nil then
+            last_imported = imported[key]
+        end
+        if custom[key] == nil and persistent[key] ~= nil then
+            -- The field was explicitly reset in KOReader. Keep the reset and
+            -- do not restore the catalog value on a later sync.
+        elseif custom[key] ~= value and (custom[key] == nil or custom[key] == last_imported) then
             custom[key] = value
             imported[key] = value
+            persistent[key] = value
             changed = true
         end
     end
 
     if not changed then
         return true, false
+    end
+
+    settings:saveSetting("grimmory_imported_props", imported)
+    settings:saveSetting("custom_props", custom)
+
+    if self.settings and type(self.settings.write) == "function" then
+        pcall(self.settings.write, self.settings)
     end
 
     if not settings:readSetting("doc_props") then

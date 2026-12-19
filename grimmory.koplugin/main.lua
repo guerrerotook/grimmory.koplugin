@@ -90,6 +90,7 @@ function Grimmory:init()
 
     self.doc_metadata = GrimmoryDocMetadata:new({
         ui = self.ui,
+        settings = self.settings,
     })
 
     self.reading_recorder = GrimmoryReadingRecorder:new({
@@ -497,8 +498,34 @@ function Grimmory:onGrimmoryBatchDownload(shelves)
                         return
                     end
 
-                    if progress.metadata_updated then
-                        self:invalidateBookMetadata(progress.book_path)
+                    if progress.state == "metadata-error" then
+                        logger:warn(
+                            "Could not synchronize Grimmory book metadata:",
+                            progress.book_path,
+                            progress.message
+                        )
+                    end
+
+                    if progress.state == "metadata-properties"
+                        and type(progress.properties) == "table"
+                        and progress.book_path
+                    then
+                        UIManager:nextTick(function()
+                            local ok, saved_or_error = pcall(
+                                self.doc_metadata.setBookProperties,
+                                self.doc_metadata,
+                                progress.book_path,
+                                progress.properties
+                            )
+                            if not ok or not saved_or_error then
+                                logger:warn(
+                                    "Could not update Grimmory book metadata:",
+                                    not ok and saved_or_error or "sidecar write failed"
+                                )
+                            else
+                                self:invalidateBookMetadata(progress.book_path)
+                            end
+                        end)
                     end
 
                     if progress.state == "batch-start" then
@@ -669,8 +696,34 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     return
                 end
 
-                if progress.metadata_updated then
-                    self:invalidateBookMetadata(progress.book_path)
+                if progress.state == "metadata-error" then
+                    logger:warn(
+                        "Could not synchronize Grimmory book metadata:",
+                        progress.book_path,
+                        progress.message
+                    )
+                end
+
+                if progress.state == "metadata-properties"
+                    and type(progress.properties) == "table"
+                    and progress.book_path
+                then
+                    UIManager:nextTick(function()
+                        local ok, saved_or_error = pcall(
+                            self.doc_metadata.setBookProperties,
+                            self.doc_metadata,
+                            progress.book_path,
+                            progress.properties
+                        )
+                        if not ok or not saved_or_error then
+                            logger:warn(
+                                "Could not update Grimmory book metadata:",
+                                not ok and saved_or_error or "sidecar write failed"
+                            )
+                        else
+                            self:invalidateBookMetadata(progress.book_path)
+                        end
+                    end)
                 end
 
                 if progress.state == "book-push-metadata" then
