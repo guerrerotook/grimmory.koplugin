@@ -34,6 +34,29 @@ to the latest release.
 > [!TIP]
 > You must restart KOReader to see the updates apply.
 
+## Sync Commands
+
+Use **Tools** -> **Grimmory** -> **Quick Sync Now** for everyday syncing.
+It uploads pending reading sessions for books already linked to Grimmory and
+downloads missing books from the configured source shelves into the download
+directory. The **Sync Reading Sessions** and **Download Books** settings still
+apply.
+
+Quick sync skips book uploads, metadata downloads, annotations, reading progress,
+shelf/collection updates, automatic matching of unlinked books, and removal of
+old downloads. Existing books are left untouched. New books use their embedded
+metadata until a full sync imports Grimmory's metadata and updates collections.
+It still checks the paginated catalog for missing books, so its duration depends
+on library size and the number of new downloads.
+
+**Sync Everything Now** retains the full synchronization workflow. It fetches
+the catalog and complete book metadata in one bulk request, reusing those details
+for local copies instead of making a separate metadata request for every book.
+This uses more memory for the catalog response on large libraries. If bulk reads
+are unavailable, it falls back to the paginated catalog and individual metadata
+requests. Book files and reading sessions are still transferred individually.
+Automatic sync and **Sync Open Book Now** retain their existing behavior.
+
 ## Reading Sessions
 
 Reading sessions record how long you read a book, and how far you got, and

@@ -403,6 +403,18 @@ function GrimmoryMenu:getTopMenu()
                 separator = true,
             }
         )
+        table.insert(
+            menu, 1,
+            {
+                text = _("Quick Sync Now"),
+                enabled_func = function()
+                    return self.settings:getBaseUri() ~= ""
+                end,
+                callback = function()
+                    UIManager:broadcastEvent(Event:new("GrimmoryQuickSync", true))
+                end,
+            }
+        )
     else
         table.insert(
             menu, 1,

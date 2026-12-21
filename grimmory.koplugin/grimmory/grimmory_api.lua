@@ -694,7 +694,18 @@ function GrimmoryAPI:getBooksPage(page_number, query)
 end
 
 ---@return (fun(): (Book | nil, integer, integer))
-function GrimmoryAPI:getBooks()
+function GrimmoryAPI:getBooks(with_properties)
+    if with_properties then
+        local ok, books = self:getBooksWithProperties()
+        if ok then
+            local index = 0
+            return function()
+                index = index + 1
+                return books[index], index, #books
+            end
+        end
+    end
+
     local page = 0
     local batch_index = 0
     local book_index = 0
@@ -768,6 +779,39 @@ local function join_metadata_values(...)
     return #result > 0 and table.concat(result, "\n") or nil
 end
 
+local function parse_book_properties(metadata)
+    return {
+        title = metadata_text(metadata.title),
+        authors = join_metadata_values(metadata.authors),
+        series = metadata_text(metadata.seriesName),
+        series_index = from_json_number(metadata.seriesNumber),
+        language = metadata_text(metadata.language),
+        keywords = join_metadata_values(metadata.categories, metadata.tags),
+        description = metadata_text(metadata.description),
+    }
+end
+
+function GrimmoryAPI:getBooksWithProperties()
+    local ok, _, body = self:request("GET", "/api/v1/books?withDescription=true&stripForListView=false")
+    if not ok or type(body) ~= "table" or (next(body) ~= nil and body[1] == nil) then
+        logger:warn("Bulk book metadata unavailable; using paginated catalog and individual details")
+        return false
+    end
+
+    local books = {}
+    for _, raw_book in ipairs(body) do
+        if type(raw_book) ~= "table" or from_json_number(raw_book.id) == nil then
+            return false
+        end
+        local book = parse_book(raw_book)
+        if type(raw_book.metadata) == "table" then
+            book.properties = parse_book_properties(raw_book.metadata)
+        end
+        table.insert(books, book)
+    end
+    return true, books
+end
+
 function GrimmoryAPI:getBookProperties(book_id)
     local ok, code, body = self:request("GET", "/api/v1/books/" .. book_id .. "?withDescription=true")
     if not ok then
@@ -784,15 +828,7 @@ function GrimmoryAPI:getBookProperties(book_id)
         return false, "Invalid Grimmory book metadata"
     end
 
-    return true, {
-        title = metadata_text(metadata.title),
-        authors = join_metadata_values(metadata.authors),
-        series = metadata_text(metadata.seriesName),
-        series_index = from_json_number(metadata.seriesNumber),
-        language = metadata_text(metadata.language),
-        keywords = join_metadata_values(metadata.categories, metadata.tags),
-        description = metadata_text(metadata.description),
-    }
+    return true, parse_book_properties(metadata)
 end
 
 function GrimmoryAPI:downloadBook(book_id, destination_path)

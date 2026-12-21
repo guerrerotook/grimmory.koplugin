@@ -112,6 +112,69 @@ local function make_sessions(count, matching_index)    local sessions = {}
 end
 
 describe("GrimmoryAPI", function()
+    describe("bulk book metadata", function()
+        it("fetches the catalog and complete properties in one request", function()
+            local api = make_api({})
+            local requests = 0
+            api.request = function(_, method, path)
+                requests = requests + 1
+                assert.are.equal("GET", method)
+                assert.are.equal("/api/v1/books?withDescription=true&stripForListView=false", path)
+                return true, 200, {
+                    { id = 42, primaryFile = { fileName = "first.epub" }, metadata = {
+                        title = "First", authors = { "Author" }, description = "Full description",
+                    } },
+                    { id = 43, metadata = { title = "Second", seriesNumber = 2 } },
+                }
+            end
+            local books = api:getBooks(true)
+
+            local first, index, total = books()
+            assert.are.equal(42, first.id)
+            assert.are.equal(1, index)
+            assert.are.equal(2, total)
+            assert.same({ title = "First", authors = "Author", description = "Full description" }, first.properties)
+            assert.are.equal("first.epub", first.primary_file.filename)
+            assert.same({ title = "Second", series_index = 2 }, books().properties)
+            assert.is_nil(books())
+            assert.are.equal(1, requests)
+        end)
+
+        it("falls back to paginated books when bulk reads are unsupported", function()
+            local api = make_api({})
+            local requests = {}
+            api.request = function(_, _, path)
+                table.insert(requests, path)
+                if path:find("stripForListView", 1, true) then return false, 404 end
+                if path:find("page=0", 1, true) then
+                    return true, 200, { content = { { id = 42 } }, page = { totalElements = 1 } }
+                end
+                return true, 200, { content = {} }
+            end
+
+            local books = api:getBooks(true)
+            assert.are.equal(42, books().id)
+            assert.is_nil(books())
+            assert.are.equal(3, #requests)
+        end)
+
+        it("uses lightweight pagination when bulk metadata is not requested", function()
+            local api = make_api({ { content = { { id = 42 } } } })
+
+            assert.are.equal(42, api:getBooks(false)().id)
+            assert.are.equal(1, #api.requests)
+            assert.truthy(api.requests[1].path:find("/books/page", 1, true))
+        end)
+
+        it("rejects malformed bulk responses", function()
+            local api = make_api({})
+            for _, response in ipairs({ { error = "failure" }, { { metadata = {} } }, "invalid" }) do
+                api.request = function() return true, 200, response end
+                assert.is_false(api:getBooksWithProperties())
+            end
+        end)
+    end)
+
     describe("getBookProperties", function()
         it("maps Grimmory details to KOReader properties and ignores empty values", function()
             local api = make_api({})
