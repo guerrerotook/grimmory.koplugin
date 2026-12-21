@@ -2,6 +2,7 @@ local function make_plugin(save_properties)
     local invalidated = {}
     local reset = {}
     local pending = {}
+    local settings_init_count = 0
     local noop = function() end
     local modules = {
         gettext = function(text) return text end,
@@ -49,7 +50,10 @@ local function make_plugin(save_properties)
     plugin.isReadyToSync = function() return true end
     plugin.isWifiConnected = function() return true end
     plugin.refreshUI = noop
-    plugin.settings = { init = noop, getSyncEnableWifi = function() return false end }
+    plugin.settings = {
+        init = function() settings_init_count = settings_init_count + 1 end,
+        getSyncEnableWifi = function() return false end,
+    }
     plugin.menu = { onGrimmorySyncStart = noop, onGrimmorySyncComplete = noop }
     plugin.dialog_manager = {
         toast = noop,
@@ -72,12 +76,13 @@ local function make_plugin(save_properties)
             end
         end,
     }
-    return plugin, invalidated, reset
+    return plugin, invalidated, reset, function() return settings_init_count end
 end
 
 describe("Grimmory metadata cache invalidation", function()
     it("routes quick sync without running full sync or reloading the document", function()
-        local plugin = make_plugin(function() error("Unexpected metadata write") end)
+        local plugin, _, _, get_settings_init_count =
+            make_plugin(function() error("Unexpected metadata write") end)
         local called = false
         plugin.synchronizer.synchronizeAll = function() error("Unexpected full sync") end
         plugin.synchronizer.synchronizeQuick = function()
@@ -88,6 +93,20 @@ describe("Grimmory metadata cache invalidation", function()
         plugin:onGrimmoryQuickSync(true)
 
         assert(called)
+        assert(get_settings_init_count() == 1)
+    end)
+
+    it("reloads settings after a quick sync failure", function()
+        local plugin, _, _, get_settings_init_count =
+            make_plugin(function() return true, false end)
+        plugin.synchronizer.synchronizeQuick = function() end
+        plugin.executor.background = function(_, callback)
+            callback(function() return false, "download failed" end, function() end)
+        end
+
+        plugin:onGrimmoryQuickSync(false)
+
+        assert(get_settings_init_count() == 1)
     end)
 
     for _, workflow in ipairs({ "onGrimmorySync", "onGrimmoryBatchDownload" }) do

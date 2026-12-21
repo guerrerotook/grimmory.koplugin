@@ -816,6 +816,7 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book, quick_sync)
             end
         )
 
+        self.settings:init()
         self.is_synchronizing = false
         self.menu:onGrimmorySyncComplete()
 
