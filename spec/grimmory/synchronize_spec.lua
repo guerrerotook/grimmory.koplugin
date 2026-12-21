@@ -1426,6 +1426,163 @@ describe("GrimmorySynchronize", function()
         end)
     end)
 
+    describe("quick sync", function()
+        it("only uploads sessions and requests missing books", function()
+            local synchronize = make_synchronize({})
+            local calls = {}
+            synchronize.checkForHealthyServer = function() return true end
+            synchronize.pushAllPendingBookMetadata = function(_, _, sessions_only)
+                assert.is_true(sessions_only)
+                table.insert(calls, "sessions")
+            end
+            synchronize.pullBooks = function(_, _, new_books_only)
+                assert.is_true(new_books_only)
+                table.insert(calls, "downloads")
+            end
+            local unexpected = function() error("Unexpected full-sync operation") end
+            synchronize.upload = { uploadBooks = unexpected }
+            synchronize.synchronizeShelves = unexpected
+            synchronize.pullBatchBookProperties = unexpected
+            synchronize.removeEmptyShelves = unexpected
+
+            synchronize:synchronizeQuick(function() end)
+
+            assert.same({ "sessions", "downloads" }, calls)
+        end)
+
+        it("does not start work when the server is unhealthy", function()
+            local synchronize = make_synchronize({})
+            synchronize.checkForHealthyServer = function() return false end
+            synchronize.pushAllPendingBookMetadata = function() error("Unexpected upload") end
+
+            assert.has_error(function() synchronize:synchronizeQuick(function() end) end,
+                "Cannot connect to valid server")
+        end)
+
+        it("selects session-only pending work and skips progress, annotations and matching", function()
+            local synchronize = make_synchronize({})
+            synchronize.repository.getBooksPendingSync = function(_, sessions, progress)
+                assert.is_true(sessions)
+                assert.is_false(progress)
+                return { 1, 2 }
+            end
+            synchronize.pushBookSessions = spy.new(function() end)
+            local unexpected = function() error("Unexpected full-sync operation") end
+            synchronize.associateUnlinkedBooks = spy.new(unexpected)
+            synchronize.pushBookMetadata = spy.new(unexpected)
+            synchronize.synchronizeBookAnnotationsById = spy.new(unexpected)
+
+            synchronize:pushAllPendingBookMetadata(function() end, true)
+
+            assert.spy(synchronize.pushBookSessions).was.called(2)
+            assert.spy(synchronize.associateUnlinkedBooks).was_not.called()
+            assert.spy(synchronize.pushBookMetadata).was_not.called()
+            assert.spy(synchronize.synchronizeBookAnnotationsById).was_not.called()
+        end)
+
+        it("leaves existing books untouched", function()
+            fake_files = { ["/downloads/book.epub"] = "partial" }
+            local synchronize = make_synchronize({})
+            synchronize.getBookDownloadPath = function() return "/downloads/book.epub", true end
+            synchronize.repository.upsertBook = spy.new(function() error("Unexpected book update") end)
+            synchronize.pullBookProperties = spy.new(function() error("Unexpected metadata fetch") end)
+            synchronize.pullBookProgress = spy.new(function() error("Unexpected progress fetch") end)
+
+            local path, downloaded, _, metadata = synchronize:pullBook({ id = 42 }, nil, nil, function() end, true)
+
+            assert.are.equal("/downloads/book.epub", path)
+            assert.is_false(downloaded)
+            assert.is_false(metadata)
+            assert.spy(synchronize.repository.upsertBook).was_not.called()
+            assert.spy(synchronize.pullBookProperties).was_not.called()
+            assert.spy(synchronize.pullBookProgress).was_not.called()
+        end)
+
+        it("downloads and tracks new books without fetching metadata or progress", function()
+            fake_files = {}
+            fake_full_hashes = {}
+            local path = "/downloads/new.epub"
+            local synchronize = make_synchronize({})
+            synchronize.getBookDownloadPath = function() return path, false end
+            synchronize.downloadBook = function(_, book_id, destination)
+                assert.are.equal(42, book_id)
+                fake_files[destination] = "downloaded-content"
+                return true
+            end
+            synchronize.repository.upsertBook = function() return true, 1, nil end
+            synchronize.repository.linkBook = function() return true end
+            synchronize.pullBookProperties = spy.new(function() end)
+            synchronize.pullBookProgress = spy.new(function() end)
+            synchronize.associateWithShelves = spy.new(function() end)
+
+            local downloaded_path, downloaded = synchronize:pullBook({ id = 42 }, nil, nil, function() end, true)
+
+            assert.are.equal(path, downloaded_path)
+            assert.is_true(downloaded)
+            assert.is_true(synchronize:isManagedDownload(path))
+            assert.spy(synchronize.pullBookProperties).was_not.called()
+            assert.spy(synchronize.pullBookProgress).was_not.called()
+            assert.spy(synchronize.associateWithShelves).was_not.called()
+        end)
+
+        it("uses the lightweight catalog and never performs download cleanup", function()
+            local synchronize = make_synchronize({}, nil, {
+                getDownloadDirectory = function() return "/downloads" end,
+            })
+            synchronize.api.getBooks = function(_, with_properties)
+                assert.is_false(with_properties)
+                local book = { id = 42 }
+                return function()
+                    local current = book
+                    book = nil
+                    return current, 1, 1
+                end
+            end
+            synchronize.isTargetBook = function() return true end
+            synchronize.pullBook = function(_, _, _, _, _, new_books_only)
+                assert.is_true(new_books_only)
+                return "/downloads/book.epub", false, false, false
+            end
+            local util_module = require("util")
+            local original_find_files = util_module.findFiles
+            local cleanup = spy.new(function() end)
+            util_module.findFiles = cleanup
+
+            local ok, message = pcall(synchronize.pullBooks, synchronize, function() end, true)
+            util_module.findFiles = original_find_files
+
+            assert.is_true(ok, message)
+            assert.spy(cleanup).was_not.called()
+        end)
+
+        it("reuses bulk properties instead of fetching individual book details", function()
+            local properties = { title = "Bulk title", description = "Description" }
+            local synchronize = make_synchronize({}, nil, {
+                getDownloadDirectory = function() return "/downloads" end,
+            })
+            synchronize.api.getBooks = function(_, with_properties)
+                assert.is_true(with_properties)
+                local book = { id = 42, properties = properties }
+                return function()
+                    local current = book
+                    book = nil
+                    return current, 1, 1
+                end
+            end
+            synchronize.isTargetBook = function() return true end
+            synchronize.pullBook = function(_, book, _, _, callback)
+                synchronize:pullBookProperties("/downloads/book.epub", nil, book.id, callback)
+                return "/downloads/book.epub", false, false, true
+            end
+            local events = {}
+
+            synchronize:pullBooks(function(event) table.insert(events, event) end)
+
+            assert.same(properties, events[1].properties)
+            assert.spy(synchronize.api.getBookProperties).was_not.called()
+        end)
+    end)
+
     describe("batch shelf downloads", function()
         it("updates verified batch copies on full sync outside the regular target shelves", function()
             local first = "/downloads/First/book.pdf"

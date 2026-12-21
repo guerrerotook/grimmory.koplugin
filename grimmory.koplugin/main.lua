@@ -511,7 +511,7 @@ function Grimmory:onGrimmoryBatchDownload(shelves)
                         and progress.book_path
                     then
                         UIManager:nextTick(function()
-                            local ok, saved_or_error = pcall(
+                            local ok, saved_or_error, changed = pcall(
                                 self.doc_metadata.setBookProperties,
                                 self.doc_metadata,
                                 progress.book_path,
@@ -522,7 +522,7 @@ function Grimmory:onGrimmoryBatchDownload(shelves)
                                     "Could not update Grimmory book metadata:",
                                     not ok and saved_or_error or "sidecar write failed"
                                 )
-                            else
+                            elseif changed then
                                 self:invalidateBookMetadata(progress.book_path)
                             end
                         end)
@@ -609,7 +609,11 @@ function Grimmory:onGrimmoryBatchDownload(shelves)
     )
 end
 
-function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
+function Grimmory:onGrimmoryQuickSync(verbose)
+    self:onGrimmorySync(verbose, nil, nil, true)
+end
+
+function Grimmory:onGrimmorySync(verbose, book_path, refresh_book, quick_sync)
     if not self:isReadyToSync() then
         return
     end
@@ -648,7 +652,7 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
         local update_callback, close_callback
         if verbose then
             update_callback, close_callback = self.dialog_manager:showProgressDialog(
-                _("Synchronizing to Grimmory"),
+                quick_sync and _("Quick Sync to Grimmory") or _("Synchronizing to Grimmory"),
                 queue_terminate,
                 _("Continue synchronization?")
             )
@@ -687,6 +691,8 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
             function(progress_callback)
                 if book_path then
                     self.synchronizer:synchronizeBook(book_path, refresh_book, progress_callback)
+                elseif quick_sync then
+                    self.synchronizer:synchronizeQuick(progress_callback)
                 else
                     self.synchronizer:synchronizeAll(progress_callback)
                 end
@@ -709,7 +715,7 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     and progress.book_path
                 then
                     UIManager:nextTick(function()
-                        local ok, saved_or_error = pcall(
+                        local ok, saved_or_error, changed = pcall(
                             self.doc_metadata.setBookProperties,
                             self.doc_metadata,
                             progress.book_path,
@@ -720,13 +726,13 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                                 "Could not update Grimmory book metadata:",
                                 not ok and saved_or_error or "sidecar write failed"
                             )
-                        else
+                        elseif changed then
                             self:invalidateBookMetadata(progress.book_path)
                         end
                     end)
                 end
 
-                if progress.state == "book-push-metadata" then
+                if progress.state == "book-push-metadata" or progress.state == "push-book-metadata" then
                     local pushed_books = progress.pushed_books or 0
                     local total_books = progress.total_books or 0
 
@@ -797,7 +803,7 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
                     book_upload_count = book_upload_count + 1
                 elseif progress.state == "book-upload-error" then
                     book_upload_error_count = book_upload_error_count + 1
-                elseif progress.state == "book-pull-metadata" then
+                elseif progress.state == "book-pull-metadata" and not quick_sync then
                     book_refresh_count = book_refresh_count + 1
                 end
 
@@ -810,6 +816,7 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
             end
         )
 
+        self.settings:init()
         self.is_synchronizing = false
         self.menu:onGrimmorySyncComplete()
 
@@ -850,8 +857,10 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
         UIManager:broadcastEvent(Event:new("RefreshContent"))
 
         -- Also force refresh collections in this process
-        ReadCollection.last_read_time = 0
-        ReadCollection:_read()
+        if not quick_sync then
+            ReadCollection.last_read_time = 0
+            ReadCollection:_read()
+        end
 
         if book_path ~= nil then
             logger:info("Invalidating cache for book:", book_path)
@@ -862,11 +871,13 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book)
             end
         end
 
-        self:refreshUI()
+        if not quick_sync then
+            self:refreshUI()
+        end
 
         if verbose then
             local message = {
-                _("Completed Grimmory sync")
+                quick_sync and _("Completed Grimmory quick sync") or _("Completed Grimmory sync")
             }
 
             if session_count > 0 then

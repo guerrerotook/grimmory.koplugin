@@ -1015,8 +1015,8 @@ function GrimmorySynchronize:synchronizeBookAnnotationsById(book_id)
     self:synchronizeBookAnnotations(book.book_path, book.grimmory_id)
 end
 
-function GrimmorySynchronize:pushAllPendingBookMetadata(callback)
-    if self.settings:getSyncReadingSessions() or self.settings:getSyncReadingProgress() then
+function GrimmorySynchronize:pushAllPendingBookMetadata(callback, sessions_only)
+    if not sessions_only and (self.settings:getSyncReadingSessions() or self.settings:getSyncReadingProgress()) then
         local ok, message = pcall(self.associateUnlinkedBooks, self, callback)
         if not ok then
             logger:err("Failed to automatically link local books:", message)
@@ -1029,7 +1029,7 @@ function GrimmorySynchronize:pushAllPendingBookMetadata(callback)
 
     local book_ids = self.repository:getBooksPendingSync(
         self.settings:getSyncReadingSessions(),
-        self.settings:getSyncReadingProgress()
+        not sessions_only and self.settings:getSyncReadingProgress()
     )
 
     for index, book_id in ipairs(book_ids) do
@@ -1037,8 +1037,12 @@ function GrimmorySynchronize:pushAllPendingBookMetadata(callback)
             break
         end
 
-        pcall(self.pushBookMetadata, self, book_id, callback)
-        pcall(self.synchronizeBookAnnotationsById, self, book_id)
+        if sessions_only then
+            pcall(self.pushBookSessions, self, book_id, callback)
+        else
+            pcall(self.pushBookMetadata, self, book_id, callback)
+            pcall(self.synchronizeBookAnnotationsById, self, book_id)
+        end
 
         callback({
             state = "push-book-metadata",
@@ -1871,7 +1875,7 @@ end
 ---@return boolean is_downloaded
 ---@return boolean session_only
 ---@return boolean metadata_updated
-function GrimmorySynchronize:pullBook(book, candidates, preferred_directory, callback)
+function GrimmorySynchronize:pullBook(book, candidates, preferred_directory, callback, new_books_only)
     local book_exists = false
     local is_downloaded = false
     local metadata_updated = false
@@ -1884,6 +1888,10 @@ function GrimmorySynchronize:pullBook(book, candidates, preferred_directory, cal
 
     if download_path ~= nil and util.fileExists(download_path) then
         book_exists = true
+    end
+
+    if book_exists and new_books_only then
+        return download_path, false, self:isSessionOnlyLink(nil, download_path), false
     end
 
     if not book_exists then
@@ -1996,14 +2004,16 @@ function GrimmorySynchronize:pullBook(book, candidates, preferred_directory, cal
         -- After we're done, if the book exists we should attach it
         -- to associated shelves. Progress remains untouched until the
         -- server can prove this file's hash belongs to this book.
-        self:associateWithShelves(download_path, book.shelves or {})
-        self:pullBookProgress(download_path, book.id, local_book_id, not is_downloaded)
-        metadata_updated = self:pullBookProperties(
-            download_path,
-            local_book_id,
-            book.id,
-            callback
-        )
+        if not new_books_only then
+            self:associateWithShelves(download_path, book.shelves or {})
+            self:pullBookProgress(download_path, book.id, local_book_id, not is_downloaded)
+            metadata_updated = self:pullBookProperties(
+                download_path,
+                local_book_id,
+                book.id,
+                callback
+            )
+        end
     end
 
     return download_path, is_downloaded, self:isSessionOnlyLink(nil, download_path), metadata_updated
@@ -2218,7 +2228,7 @@ function GrimmorySynchronize:removeBook(book_path)
     self.doc_metadata:purge(book_path)
 end
 
-function GrimmorySynchronize:pullBooks(callback)
+function GrimmorySynchronize:pullBooks(callback, new_books_only)
     if not self.settings:getDownloadsBooks() then
         logger:info("Book download skipped because feature is disabled")
         return
@@ -2249,12 +2259,15 @@ function GrimmorySynchronize:pullBooks(callback)
     local seen_books = {}
     local seen_grimmory_ids = {}
 
-    for book, element_count, total_books in self.api:getBooks() do
+    for book, element_count, total_books in self.api:getBooks(not new_books_only) do
+        if not new_books_only and type(book.properties) == "table" then
+            self.book_properties_cache[tostring(book.id)] = { ok = true, properties = book.properties }
+        end
         if self:isTargetBook(book) then
             seen_grimmory_ids[tostring(book.id)] = true
 
             local pull_ok, pull_path_or_message, is_downloaded, session_only, metadata_updated =
-                pcall(self.pullBook, self, book, local_candidates, nil, callback)
+                pcall(self.pullBook, self, book, local_candidates, nil, callback, new_books_only)
             if pull_ok then
                 seen_books[pull_path_or_message] = true
 
@@ -2278,6 +2291,10 @@ function GrimmorySynchronize:pullBooks(callback)
                 })
             end
         end
+    end
+
+    if new_books_only then
+        return
     end
 
     logger:dbg("Checking existing books on disk in download directory")
@@ -2359,6 +2376,15 @@ function GrimmorySynchronize:checkForHealthyServer()
     end
 
     return true
+end
+
+function GrimmorySynchronize:synchronizeQuick(callback)
+    if not self:checkForHealthyServer() then
+        error("Cannot connect to valid server")
+    end
+
+    self:pushAllPendingBookMetadata(callback, true)
+    self:pullBooks(callback, true)
 end
 
 function GrimmorySynchronize:synchronizeAll(callback)
